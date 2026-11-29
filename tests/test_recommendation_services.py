@@ -1228,3 +1228,59 @@ def test_anti_recommendation_filter_pending_vs_accepted_window(test_db: Session)
     assert 9001 not in anti_filter.excluded_tmdb_ids
     assert 9002 in anti_filter.excluded_tmdb_ids
     assert 9003 in anti_filter.excluded_tmdb_ids
+
+
+@pytest.mark.asyncio
+async def test_semantic_scorer_does_not_fail_fast_on_parse_error(
+    sample_profile_content: TasteProfileContent,
+):
+    from app.core.errors import UpstreamErrorException
+    from app.services.recommendations import SemanticScorer
+
+    class ParseOnceLLM:
+        provider_name = "gemini"
+        model_name = "gemini-3.5-flash-lite"
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def generate_structured(self, prompt: str, system_instruction: str | None = None):
+            self.calls += 1
+            if self.calls == 1:
+                raise UpstreamErrorException(
+                    message="LLM returned response that could not be parsed as JSON object",
+                    details={"provider": "gemini", "parse_error": True},
+                )
+            return {
+                "evaluations": [
+                    {
+                        "candidate_index": 0,
+                        "match_score": 88.0,
+                        "confidence": 0.9,
+                        "positive_factors": ["Strong match"],
+                        "risks": [],
+                        "reason": "Recovered on batch 2",
+                    }
+                ]
+            }
+
+    candidates = [
+        CandidateItem(
+            tmdb_id=1, media_type="movie", title="Batch 1 Movie", source_strategy="profile_genres"
+        ),
+        CandidateItem(
+            tmdb_id=2, media_type="movie", title="Batch 2 Movie", source_strategy="profile_genres"
+        ),
+    ]
+    llm = ParseOnceLLM()
+    scorer = SemanticScorer(llm_provider=llm, batch_size=1)
+
+    evals, used_fallback = await scorer.evaluate_candidates_with_status(
+        candidates=candidates,
+        profile=sample_profile_content,
+        language="pl",
+    )
+    assert llm.calls == 2
+    assert used_fallback is True
+    assert evals[1].match_score == 88.0
+    assert evals[1].reason == "Recovered on batch 2"

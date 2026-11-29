@@ -153,3 +153,34 @@ async def test_gemini_client_fail_fast_on_503_across_models(monkeypatch):
 
     # At most 2 attempts per model (1 initial + 1 retry) across DEFAULT_MODELS
     assert len(calls) == len(GeminiLLMClient.DEFAULT_MODELS) * 2
+
+
+@pytest.mark.asyncio
+async def test_gemini_client_retries_on_malformed_json_and_succeeds(monkeypatch):
+    monkeypatch.setattr(GeminiLLMClient, "_cached_working_model", None)
+    call_count = 0
+
+    async def no_sleep(_):
+        return None
+
+    monkeypatch.setattr("app.integrations.llm.gemini.asyncio.sleep", no_sleep)
+
+    def mock_handler(request: httpx.Request):
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            return httpx.Response(
+                200,
+                json={"candidates": [{"content": {"parts": [{"text": '{"evaluations": [bad'}]}}]},
+            )
+        return httpx.Response(
+            200,
+            json={"candidates": [{"content": {"parts": [{"text": '{"evaluations": []}'}]}}]},
+        )
+
+    mock_client = httpx.AsyncClient(transport=httpx.MockTransport(mock_handler))
+    gemini = GeminiLLMClient(api_key="fake_gemini_key", client=mock_client)
+
+    result = await gemini.generate_structured("Prompt")
+    assert result == {"evaluations": []}
+    assert call_count == 2

@@ -173,9 +173,28 @@ class GeminiLLMClient:
                         break
 
                     if response.status_code == 200:
-                        self._model = model_candidate
-                        GeminiLLMClient._cached_working_model = model_candidate
-                        return self._parse_response(response.json())
+                        try:
+                            parsed_result = self._parse_response(response.json())
+                            self._model = model_candidate
+                            GeminiLLMClient._cached_working_model = model_candidate
+                            return parsed_result
+                        except UpstreamErrorException as parse_exc:
+                            if parse_exc.details.get("parse_error"):
+                                last_error = parse_exc.message
+                                if attempt < 1:
+                                    logger.warning(
+                                        "Malformed JSON from %s (attempt %d), retrying...",
+                                        model_candidate,
+                                        attempt + 1,
+                                    )
+                                    await asyncio.sleep(0.2)
+                                    continue
+                                logger.warning(
+                                    "Malformed JSON from %s after retry, trying fallback model...",
+                                    model_candidate,
+                                )
+                                break
+                            raise
 
                     if response.status_code in (401, 403):
                         logger.error(
@@ -214,6 +233,11 @@ class GeminiLLMClient:
                         details={"provider": "gemini", "status_code": response.status_code},
                     )
 
+            if last_error and "could not be parsed as JSON object" in last_error:
+                raise UpstreamErrorException(
+                    message=last_error,
+                    details={"provider": "gemini", "parse_error": True},
+                )
             if last_error and "429" in last_error:
                 raise RateLimitedException(
                     message=f"Gemini API rate limit exceeded across fallback models: {last_error}",
@@ -263,5 +287,5 @@ class GeminiLLMClient:
             )
             raise UpstreamErrorException(
                 message="LLM returned response that could not be parsed as JSON object",
-                details={"provider": "gemini", "error": str(exc)},
+                details={"provider": "gemini", "error": str(exc), "parse_error": True},
             ) from exc

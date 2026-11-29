@@ -300,7 +300,7 @@ class RuleBasedRanker:
 class SemanticScorer:
     """Interacts with LLMProvider to evaluate semantic fit, reasons, and risks for candidates."""
 
-    DEFAULT_BATCH_SIZE: int = 10
+    DEFAULT_BATCH_SIZE: int = 7
 
     def __init__(
         self,
@@ -490,14 +490,25 @@ Guidelines:
                             global_idx, cand, language=language
                         )
             except (AuthRequiredException, RateLimitedException, UpstreamErrorException) as e:
-                logger.warning(
-                    "LLM upstream error on batch %d-%d: %s. Failing fast to heuristic fallback.",
-                    batch_start,
-                    batch_start + len(batch) - 1,
-                    e,
+                is_parse_error = isinstance(e, UpstreamErrorException) and bool(
+                    (e.details or {}).get("parse_error")
                 )
+                if is_parse_error:
+                    logger.warning(
+                        "LLM JSON parse error on batch %d-%d: %s. Using batch fallback.",
+                        batch_start,
+                        batch_start + len(batch) - 1,
+                        e,
+                    )
+                else:
+                    logger.warning(
+                        "LLM upstream error on batch %d-%d: %s. Failing fast to fallback.",
+                        batch_start,
+                        batch_start + len(batch) - 1,
+                        e,
+                    )
+                    fail_fast_triggered = True
                 used_fallback = True
-                fail_fast_triggered = True
                 for local_idx, cand in enumerate(batch):
                     global_idx = batch_start + local_idx
                     results[global_idx] = self._build_fallback_evaluation(
