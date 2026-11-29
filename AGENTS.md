@@ -54,6 +54,10 @@ Przed większą zmianą przeczytaj kluczowe dokumenty projektowe w `docs/`:
     otwierać własną, krótką sesję `SessionLocal()` w bloku kontekstowym;
     nigdy nie współdziel sesji pomiędzy taskami asyncio ani nie trzymaj
     otwartej transakcji podczas oczekiwania na zewnętrzne API.
+-   Granice krótkich sesji ORM: nigdy nie przekazuj żywych obiektów ORM
+    poza blok `with SessionLocal() as db:` ani przez `db.commit()` bez
+    uprzedniego odłączenia (`db.expunge(obj)`) lub zmapowania na prosty
+    obiekt DTO / schemat Pydantic.
 -   Stan UI i timeouty API: każde żądanie asynchroniczne z frontendu musi
     posiadać limit czasu (`AbortController`), aby przyciski akcji nigdy nie
     pozostawały trwale zablokowane w razie awarii sieci lub upstreamu.
@@ -76,7 +80,8 @@ Przed większą zmianą przeczytaj kluczowe dokumenty projektowe w `docs/`:
 
 -   Dodaj testy do każdej nowej logiki (TDD/BFF: weryfikacja błędu/test, potem minimalna implementacja).
 -   Przed i po zmianach uruchom linter i testy zgodnie z CI (`ruff check app tests`, `pytest`).
--   Praca w `git worktree`: jeśli worktree nie posiada własnego `.venv`, uruchom testy korzystając z `.venv` repozytorium głównego przed zmergowaniem do `main`.
+-   Praca w `git worktree`: jeśli worktree nie posiada własnego `.venv`, uruchom testy z `PYTHONPATH=.` korzystając z `.venv` repozytorium głównego (np. `PYTHONPATH=. /ścieżka/do/main/.venv/bin/pytest`), aby uniknąć importowania `app/` z editable install głównego repozytorium.
+-   Testy zadań w tle i krótkich sesji: w testach funkcji korzystających z `session_factory()` nie mockuj metod zapytań DB na pustą listę `[]`; zasil testową bazę realnymi rekordami ORM (np. `MediaItem`, `WatchHistory`), aby wyłapać błędy `DetachedInstanceError` po zamknięciu sesji.
 -   Zmiany stringów UI / marki: przed zatwierdzeniem zmian w `frontend/` lub `locales/`, przeszukaj `tests/` pod kątem asercji HTML i tłumaczeń (np. `test_decision_api.py`, `test_language_api.py`).
 -   Testuj integracje z mockami; testy live oznaczaj oddzielnie.
 -   Do mockowania zapytań HTTP w testach używaj wyłącznie wbudowanego
