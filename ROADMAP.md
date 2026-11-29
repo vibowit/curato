@@ -139,18 +139,18 @@ Szczegółowy plan techniczny: patrz [docs/plans/plan-seriale-jakosc-rekomendacj
 
 **Akceptacja:** Każda edycja rekomendacji zawiera dokładnie 1 film i 1 serial wysokiej jakości spoza typowych gatunków profilu, zapobiegając wpadaniu w bańkę rekomendacyjną. (Ukończono pomyślnie)
 
-## Etap 12 -- Niezawodność silnika, odporność LLM i usprawnienia UX (Backlog do realizacji)
+## Etap 12 -- Niezawodność silnika, odporność LLM i usprawnienia UX
 
--   [ ] **12.1. Jawny wskaźnik trybu awaryjnego (Fallback badge w UI)**:
+-   [x] **12.1. Jawny wskaźnik trybu awaryjnego (Fallback badge w UI)**:
     - Dodanie flagi `is_fallback` do `RecommendationRunRead` i bazy danych.
     - Wizualna informacja w interfejsie (`⚡ Tryb awaryjny – rekomendacje wygenerowane na podstawie rankera lokalnego`), gdy serwery Gemini były niedostępne.
--   [ ] **12.2. Podział oceny kandydatów na mniejsze paczki (Batching LLM)**:
+-   [x] **12.2. Podział oceny kandydatów na mniejsze paczki (Batching LLM)**:
     - Ewaluacja kandydatów w mniejszych partiach (np. po 10-12 pozycji zamiast 25 naraz).
     - Zmniejszenie obciążenia pojedynczych requestów i eliminacja ryzyka zrzucenia połączenia (503) przez upstream Google.
--   [ ] **12.3. Automatyczny test spójności bazy danych (`alembic check` w pytest)**:
+-   [x] **12.3. Automatyczny test spójności bazy danych (`alembic check` w pytest)**:
     - Test weryfikujący zgodność modeli SQLAlchemy z bieżącymi migracjami Alembic.
     - Fail-fast w CI w razie braku wygenerowania lub zastosowania migracji.
--   [ ] **12.4. Asynchroniczne generowanie edycji ze statusem postępu (Background Jobs)**:
+-   [x] **12.4. Asynchroniczne generowanie edycji ze statusem postępu (Background Jobs)**:
     - Refaktoryzacja `POST /api/recommendation-runs` na zadanie w tle (odpowiedź `202 Accepted`).
     - Pasek postępu i polling statusu w UI (np. *„1/3 Pobieranie kandydatów... 2/3 Analiza AI... 3/3 Zróżnicowanie listy...”*).
 
