@@ -13,6 +13,9 @@ document.addEventListener("DOMContentLoaded", () => {
     languages: [],
     currentLang: localStorage.getItem("movie_recommend_lang") || "pl",
     translations: {},
+    activePollTimer: null,
+    pollAbortController: null,
+    activePollingRunId: null,
   };
 
   // DOM Elements
@@ -44,6 +47,11 @@ document.addEventListener("DOMContentLoaded", () => {
   const formNewRun = document.getElementById("form-new-run");
   const historyTableContainer = document.getElementById("history-table-container");
   const toastContainer = document.getElementById("toast-container");
+  const fallbackBanner = document.getElementById("fallback-banner");
+  const generationProgress = document.getElementById("generation-progress");
+  const generationProgressPercent = document.getElementById("generation-progress-percent");
+  const generationProgressBar = document.getElementById("generation-progress-bar");
+  const generationProgressDetail = document.getElementById("generation-progress-detail");
 
   // Translation helper
   function t(key, fallback = "") {
@@ -78,12 +86,19 @@ document.addEventListener("DOMContentLoaded", () => {
     const controller = new AbortController();
     const timeoutMs = options.timeoutMs || 90000;
     const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+    if (options.signal) {
+      if (options.signal.aborted) {
+        controller.abort();
+      } else {
+        options.signal.addEventListener("abort", () => controller.abort(), { once: true });
+      }
+    }
 
     try {
       const resp = await fetch(path, {
         ...options,
         headers,
-        signal: options.signal || controller.signal,
+        signal: controller.signal,
       });
       clearTimeout(timeoutId);
       if (!resp.ok) {
@@ -210,6 +225,7 @@ document.addEventListener("DOMContentLoaded", () => {
       runSelect.innerHTML = "";
 
       if (!runs || runs.length === 0) {
+        updateFallbackBanner(null);
         runSelect.innerHTML = `<option value="">${t("run_select_empty", "Brak wygenerowanych edycji")}</option>`;
         recsContainer.innerHTML = `
           <div class="empty-state">
@@ -245,6 +261,132 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   }
 
+  function updateFallbackBanner(run) {
+    if (!fallbackBanner) return;
+    fallbackBanner.classList.toggle("hidden", !run || !run.is_fallback);
+  }
+
+  function hideGenerationProgress() {
+    if (!generationProgress) return;
+    generationProgress.classList.add("hidden");
+  }
+
+  function updateGenerationProgress(run) {
+    if (!generationProgress || !run) return;
+    generationProgress.classList.remove("hidden");
+
+    const total = run.progress_total || 3;
+    const step = run.progress_step || 0;
+    const percent = run.status === "completed" ? 100 : Math.min(100, Math.round((step / total) * 100));
+
+    if (generationProgressPercent) {
+      generationProgressPercent.textContent = `${percent}%`;
+    }
+    if (generationProgressBar) {
+      generationProgressBar.style.width = `${percent}%`;
+    }
+    if (generationProgressDetail) {
+      if (run.status === "failed") {
+        generationProgressDetail.textContent = run.summary || t("progress_failed", "Generowanie edycji nie powiodło się.");
+      } else if (step >= 1 && step <= total) {
+        generationProgressDetail.textContent = t(`progress_step_${step}`, run.progress_message || "");
+      } else {
+        generationProgressDetail.textContent = run.progress_message || t("progress_generating_title", "Generowanie nowej edycji...");
+      }
+    }
+
+    generationProgress.querySelectorAll(".progress-step[data-step]").forEach((stepEl) => {
+      const stepNum = Number(stepEl.dataset.step);
+      stepEl.classList.remove("is-active", "is-done", "is-error");
+      if (run.status === "failed") {
+        if (stepNum < step) {
+          stepEl.classList.add("is-done");
+        } else if (stepNum === (step || 1)) {
+          stepEl.classList.add("is-error");
+        }
+      } else if (run.status === "completed") {
+        stepEl.classList.add("is-done");
+      } else {
+        if (stepNum < step) {
+          stepEl.classList.add("is-done");
+        } else if (stepNum === step) {
+          stepEl.classList.add("is-active");
+        }
+      }
+    });
+  }
+
+  function stopPolling() {
+    if (state.activePollTimer) {
+      clearTimeout(state.activePollTimer);
+      state.activePollTimer = null;
+    }
+    if (state.pollAbortController) {
+      state.pollAbortController.abort();
+      state.pollAbortController = null;
+    }
+    state.activePollingRunId = null;
+  }
+
+  function startPollingRun(runId) {
+    stopPolling();
+    state.activePollingRunId = runId;
+    const startedAt = Date.now();
+    const maxDurationMs = 5 * 60 * 1000;
+    let consecutiveErrors = 0;
+
+    async function pollOnce() {
+      if (state.activePollingRunId !== runId) return;
+      if (Date.now() - startedAt > maxDurationMs) {
+        stopPolling();
+        showToast(t("error_timeout", "Przekroczono limit czasu generowania edycji."), "error");
+        return;
+      }
+
+      state.pollAbortController = new AbortController();
+      try {
+        const run = await api(`/api/recommendation-runs/${runId}`, {
+          timeoutMs: 15000,
+          signal: state.pollAbortController.signal,
+        });
+        if (state.activePollingRunId !== runId) return;
+        consecutiveErrors = 0;
+        updateGenerationProgress(run);
+        updateFallbackBanner(run);
+
+        if (run.status === "completed") {
+          stopPolling();
+          showToast(`${t("toast_run_success", "Nowa edycja rekomendacji została wygenerowana!")} #${run.id}`, "success");
+          await loadRuns();
+          setTimeout(() => {
+            if (!state.activePollingRunId) hideGenerationProgress();
+          }, 1500);
+          return;
+        }
+
+        if (run.status === "failed") {
+          stopPolling();
+          showToast(run.summary || t("progress_failed", "Błąd generowania rekomendacji."), "error");
+          await loadRuns();
+          return;
+        }
+
+        state.activePollTimer = setTimeout(pollOnce, 1500);
+      } catch (err) {
+        if (state.activePollingRunId !== runId) return;
+        consecutiveErrors += 1;
+        if (consecutiveErrors >= 5) {
+          stopPolling();
+          showToast(`Error polling run #${runId}: ${err.message}`, "error");
+          return;
+        }
+        state.activePollTimer = setTimeout(pollOnce, 2500);
+      }
+    }
+
+    state.activePollTimer = setTimeout(pollOnce, 1500);
+  }
+
   // Load Single Run Details and Items
   async function loadRunDetails(runId) {
     try {
@@ -262,6 +404,16 @@ document.addEventListener("DOMContentLoaded", () => {
       // Update Run Info Toolbar
       runMetaStatus.textContent = run.status.toUpperCase();
       runMetaStatus.className = `badge ${run.status === "completed" ? "badge-success" : "badge-warning"}`;
+      updateFallbackBanner(run);
+
+      if (run.status === "pending" || run.status === "running") {
+        updateGenerationProgress(run);
+        if (state.activePollingRunId !== run.id) {
+          startPollingRun(run.id);
+        }
+      } else if (!state.activePollingRunId) {
+        hideGenerationProgress();
+      }
 
       const localeCode = state.currentLang === "en" ? "en-US" : "pl-PL";
       const dateFormatted = new Date(run.created_at).toLocaleString(localeCode);
@@ -895,11 +1047,25 @@ document.addEventListener("DOMContentLoaded", () => {
       const newRun = await api("/api/recommendation-runs", {
         method: "POST",
         body: JSON.stringify(payload),
+        timeoutMs: 30000,
       });
 
       modalNewRun.classList.add("hidden");
-      showToast(`${t("toast_run_success", "Nowa edycja rekomendacji została wygenerowana!")} #${newRun.id}`, "success");
-      await loadRuns();
+      updateGenerationProgress(newRun);
+
+      if (newRun.status === "completed") {
+        showToast(`${t("toast_run_success", "Nowa edycja rekomendacji została wygenerowana!")} #${newRun.id}`, "success");
+        await loadRuns();
+        setTimeout(() => {
+          if (!state.activePollingRunId) hideGenerationProgress();
+        }, 1500);
+      } else if (newRun.status === "failed") {
+        showToast(newRun.summary || t("progress_failed", "Błąd generowania rekomendacji."), "error");
+        await loadRuns();
+      } else {
+        showToast(`${t("toast_run_started", "Rozpoczęto generowanie nowej edycji...")} #${newRun.id}`, "info");
+        startPollingRun(newRun.id);
+      }
     } catch (err) {
       showToast(`Error: ${err.message}`, "error");
     } finally {

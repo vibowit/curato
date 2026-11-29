@@ -1,7 +1,7 @@
 from unittest.mock import AsyncMock, patch
 
 from fastapi.testclient import TestClient
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, sessionmaker
 
 from app.models.taste import TasteProfile
 from app.schemas.recommendation import CandidateItem
@@ -91,7 +91,15 @@ def test_create_and_get_recommendation_run(app_client: TestClient, db_session: S
         ]
     }
 
+    test_session_factory = sessionmaker(
+        autocommit=False, autoflush=False, bind=db_session.get_bind()
+    )
+
     with (
+        patch(
+            "app.api.v1.recommendations.SessionLocal",
+            new=test_session_factory,
+        ),
         patch(
             "app.services.discovery.DiscoveryService.discover_candidates",
             new=AsyncMock(return_value=mock_candidates),
@@ -105,25 +113,32 @@ def test_create_and_get_recommendation_run(app_client: TestClient, db_session: S
             "/api/recommendation-runs",
             json={"movie_limit": 1, "show_limit": 1, "mode": "weekly"},
         )
-        assert res.status_code == 201
+        assert res.status_code == 202
         data = res.json()
-        assert data["status"] == "completed"
+        assert data["status"] == "pending"
         assert data["profile_version"] == "v1.0-gemini"
-        assert len(data["recommendations"]) == 2
+        assert data["progress_step"] == 0
+        assert data["progress_total"] == 3
+        assert data["is_fallback"] is False
 
         run_id = data["id"]
-        rec1 = data["recommendations"][0]
-        assert rec1["status"] == "pending"
-        assert rec1["match_score"] > 90.0
-        assert "is_wildcard" in rec1
-        assert rec1["media_item"]["title"] in ["Prisoners", "Mindhunter"]
 
-        # Test GET /api/recommendation-runs/{run_id}
+        # Test GET /api/recommendation-runs/{run_id} (polling after background task)
         get_res = app_client.get(f"/api/recommendation-runs/{run_id}")
         assert get_res.status_code == 200
         get_data = get_res.json()
         assert get_data["id"] == run_id
+        assert get_data["status"] == "completed"
+        assert get_data["progress_step"] == 3
+        assert get_data["progress_total"] == 3
+        assert get_data["is_fallback"] is False
         assert len(get_data["recommendations"]) == 2
+
+        rec1 = get_data["recommendations"][0]
+        assert rec1["status"] == "pending"
+        assert rec1["match_score"] > 90.0
+        assert "is_wildcard" in rec1
+        assert rec1["media_item"]["title"] in ["Prisoners", "Mindhunter"]
 
         # Test GET /api/recommendation-runs list
         list_res = app_client.get("/api/recommendation-runs")
@@ -131,7 +146,96 @@ def test_create_and_get_recommendation_run(app_client: TestClient, db_session: S
         list_data = list_res.json()
         assert len(list_data) == 1
         assert list_data[0]["id"] == run_id
+        assert list_data[0]["is_fallback"] is False
         assert list_data[0]["recommendations_count"] == 2
+
+
+def test_create_recommendation_run_fallback_mode(app_client: TestClient, db_session: Session):
+    seed_active_profile(db_session)
+
+    mock_candidates = [
+        CandidateItem(
+            tmdb_id=301,
+            media_type="movie",
+            title="Se7en",
+            year=1995,
+            genres=["Crime", "Drama"],
+            director_or_creator="David Fincher",
+            vote_average=8.4,
+            overview="Two detectives hunt a serial killer.",
+            source_strategy="director",
+        ),
+        CandidateItem(
+            tmdb_id=401,
+            media_type="show",
+            title="True Detective",
+            year=2014,
+            genres=["Crime", "Drama"],
+            director_or_creator="Nic Pizzolatto",
+            vote_average=8.9,
+            overview="Anthology crime drama.",
+            source_strategy="profile_genres",
+        ),
+    ]
+
+    test_session_factory = sessionmaker(
+        autocommit=False, autoflush=False, bind=db_session.get_bind()
+    )
+
+    with (
+        patch(
+            "app.api.v1.recommendations.SessionLocal",
+            new=test_session_factory,
+        ),
+        patch(
+            "app.services.discovery.DiscoveryService.discover_candidates",
+            new=AsyncMock(return_value=mock_candidates),
+        ),
+        patch(
+            "app.integrations.llm.gemini.GeminiLLMClient.generate_structured",
+            new=AsyncMock(side_effect=RuntimeError("503 Service Unavailable")),
+        ),
+    ):
+        res = app_client.post(
+            "/api/recommendation-runs",
+            json={"movie_limit": 1, "show_limit": 1, "mode": "ondemand"},
+        )
+        assert res.status_code == 202
+        run_id = res.json()["id"]
+
+        get_res = app_client.get(f"/api/recommendation-runs/{run_id}")
+        assert get_res.status_code == 200
+        get_data = get_res.json()
+        assert get_data["status"] == "completed"
+        assert get_data["is_fallback"] is True
+        assert len(get_data["recommendations"]) == 2
+
+        list_res = app_client.get("/api/recommendation-runs")
+        assert list_res.status_code == 200
+        assert list_res.json()[0]["is_fallback"] is True
+
+
+def test_recommendation_run_polling_progress_fields(app_client: TestClient, db_session: Session):
+    from app.models.recommendation import RecommendationRun
+
+    run = RecommendationRun(
+        status="running",
+        progress_step=2,
+        progress_total=3,
+        progress_message="2/3 Analiza AI...",
+        is_fallback=False,
+    )
+    db_session.add(run)
+    db_session.commit()
+
+    res = app_client.get(f"/api/recommendation-runs/{run.id}")
+    assert res.status_code == 200
+    data = res.json()
+    assert data["status"] == "running"
+    assert data["progress_step"] == 2
+    assert data["progress_total"] == 3
+    assert data["progress_message"] == "2/3 Analiza AI..."
+    assert data["is_fallback"] is False
 
 
 def test_get_recommendation_run_not_found(app_client: TestClient):
