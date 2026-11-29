@@ -511,8 +511,6 @@ class DiscoveryService:
                     en_overview = (details.get("overview") or "").strip()
                     if len(en_overview) > len((cand.overview or "").strip()):
                         cand.overview = en_overview
-                except TMDBAuthError:
-                    raise
                 except Exception as e:
                     logger.debug(
                         "Failed hydrating %s overview for %s (%d): %s",
