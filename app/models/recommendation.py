@@ -21,7 +21,11 @@ class RecommendationRun(Base):
     )
     status: Mapped[str] = mapped_column(
         String(50), default="pending", nullable=False
-    )  # pending, completed, failed
+    )  # pending, running, completed, failed
+    is_fallback: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    progress_step: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    progress_total: Mapped[int] = mapped_column(Integer, default=3, nullable=False)
+    progress_message: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     profile_version: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
     model_provider: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
     model_name: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)

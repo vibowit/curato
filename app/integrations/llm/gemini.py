@@ -33,7 +33,7 @@ class GeminiLLMClient:
         self,
         api_key: Optional[str] = None,
         model: Optional[str] = None,
-        timeout: float = 25.0,
+        timeout: float = 15.0,
         client: Optional[httpx.AsyncClient] = None,
     ):
         raw_key = api_key or (
@@ -147,7 +147,7 @@ class GeminiLLMClient:
                 url = f"{self.BASE_URL}/{api_ver}/models/{model_candidate}:generateContent"
                 params = {"key": self._api_key}
 
-                for attempt in range(3):
+                for attempt in range(2):
                     try:
                         response = await client.post(
                             url,
@@ -187,9 +187,9 @@ class GeminiLLMClient:
                             details={"provider": "gemini", "status_code": response.status_code},
                         )
 
-                    # For transient 503, retry up to 2 times after backoff
-                    if response.status_code == 503 and attempt < 2:
-                        backoff = 0.5 * (attempt + 1)
+                    # For transient 503, retry once before failing fast to next model
+                    if response.status_code == 503 and attempt < 1:
+                        backoff = 0.3
                         logger.debug("503 on %s, retrying in %.1fs...", model_candidate, backoff)
                         await asyncio.sleep(backoff)
                         continue

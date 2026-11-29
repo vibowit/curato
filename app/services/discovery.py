@@ -162,12 +162,13 @@ class DiscoveryService:
 
     async def discover_candidates(
         self,
-        db: Session,
+        db: Optional[Session],
         profile: TasteProfileContent,
         exclude_genres: Optional[List[str]] = None,
         target_movies_pool: int = 60,
         target_shows_pool: int = 35,
         language: Optional[str] = None,
+        favorites: Optional[List[MediaItem]] = None,
     ) -> List[CandidateItem]:
         """Harvests candidates across 4 distinct strategies concurrently."""
         candidates_map: Dict[tuple[str, int], CandidateItem] = {}
@@ -194,7 +195,12 @@ class DiscoveryService:
         tasks = []
 
         # 2. Strategy A: Similar to favorites (40%)
-        fav_items = await self.get_favorites_from_db(db, limit=10)
+        if favorites is not None:
+            fav_items = favorites
+        elif db is not None:
+            fav_items = await self.get_favorites_from_db(db, limit=10)
+        else:
+            fav_items = []
 
         async def fetch_fav_recommendations(fav: MediaItem) -> List[Optional[CandidateItem]]:
             if not fav.tmdb_id:
