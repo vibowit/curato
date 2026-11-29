@@ -2,12 +2,14 @@ import json
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Optional
 
+import httpx
 import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.errors import InvalidStateException
 from app.integrations.llm.base import LLMProvider
+from app.integrations.llm.gemini import GeminiLLMClient
 from app.models.base import Base
 from app.models.history import WatchHistory
 from app.models.media import MediaItem
@@ -705,4 +707,314 @@ async def test_create_recommendation_run_persists_is_wildcard(test_db: Session):
     assert len([m for m in movies if not m.is_wildcard]) == 1
     assert len([s for s in shows if s.is_wildcard]) == 1
     assert len([s for s in shows if not s.is_wildcard]) == 1
+
+
+@pytest.mark.asyncio
+async def test_semantic_scorer_batches_candidates_with_mock_transport(
+    sample_profile_content: TasteProfileContent,
+):
+    from app.services.recommendations import SemanticScorer
+
+    candidates = [
+        CandidateItem(
+            tmdb_id=1000 + i,
+            media_type="movie",
+            title=f"Movie {i}",
+            genres=["Crime"],
+            vote_average=7.5,
+            source_strategy="profile_genres",
+        )
+        for i in range(25)
+    ]
+
+    batch_sizes_seen = []
+
+    def mock_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        prompt_text = body["contents"][0]["parts"][0]["text"]
+        # Count how many candidates were included in this batch prompt
+        count = prompt_text.count('"media_type": "movie"')
+        batch_sizes_seen.append(count)
+        evals = [
+            {
+                "candidate_index": idx,
+                "match_score": 80.0 + idx,
+                "confidence": 0.9,
+                "positive_factors": ["Good fit"],
+                "risks": [],
+                "reason": f"Batch reason {idx}",
+            }
+            for idx in range(count)
+        ]
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {"content": {"parts": [{"text": json.dumps({"evaluations": evals})}]}}
+                ]
+            },
+        )
+
+    mock_client = httpx.AsyncClient(transport=httpx.MockTransport(mock_handler))
+    gemini = GeminiLLMClient(api_key="fake_key", client=mock_client)
+    scorer = SemanticScorer(llm_provider=gemini, batch_size=10)
+
+    evals_map, used_fallback = await scorer.evaluate_candidates_with_status(
+        candidates=candidates,
+        profile=sample_profile_content,
+        language="en",
+    )
+
+    assert batch_sizes_seen == [10, 10, 5]
+    assert used_fallback is False
+    assert len(evals_map) == 25
+    assert all(evals_map[i].candidate_index == i for i in range(25))
+
+
+@pytest.mark.asyncio
+async def test_semantic_scorer_partial_error_and_fail_fast_with_mock_transport(
+    sample_profile_content: TasteProfileContent,
+    monkeypatch,
+):
+    from app.services.recommendations import SemanticScorer
+
+    monkeypatch.setattr(GeminiLLMClient, "_cached_working_model", None)
+
+    async def no_sleep(_):
+        return None
+
+    monkeypatch.setattr("app.integrations.llm.gemini.asyncio.sleep", no_sleep)
+
+    candidates = [
+        CandidateItem(
+            tmdb_id=2000 + i,
+            media_type="movie",
+            title=f"Movie {i}",
+            genres=["Drama"],
+            vote_average=8.0,
+            source_strategy="profile_genres",
+        )
+        for i in range(15)
+    ]
+
+    # Case 1: Batch 1 returns schema-invalid payload, Batch 2 succeeds
+    call_num = 0
+
+    def partial_error_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal call_num
+        call_num += 1
+        if call_num == 1:
+            return httpx.Response(
+                200,
+                json={"candidates": [{"content": {"parts": [{"text": '{"evaluations": "bad"}'}]}}]},
+            )
+        evals = [
+            {
+                "candidate_index": idx,
+                "match_score": 88.0,
+                "confidence": 0.9,
+                "positive_factors": ["Strong match"],
+                "risks": [],
+                "reason": "LLM batch 2",
+            }
+            for idx in range(5)
+        ]
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {"content": {"parts": [{"text": json.dumps({"evaluations": evals})}]}}
+                ]
+            },
+        )
+
+    scorer1 = SemanticScorer(
+        llm_provider=GeminiLLMClient(
+            api_key="fake_key",
+            client=httpx.AsyncClient(transport=httpx.MockTransport(partial_error_handler)),
+        ),
+        batch_size=10,
+    )
+    res1, fallback1 = await scorer1.evaluate_candidates_with_status(
+        candidates, sample_profile_content, language="en"
+    )
+    assert fallback1 is True
+    assert call_num == 2
+    assert len(res1) == 15
+    assert res1[10].reason == "LLM batch 2"
+
+    # Case 2: Batch 1 hits upstream 503 across all models -> fail-fast skips Batch 2
+    upstream_calls = 0
+
+    def upstream_503_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal upstream_calls
+        upstream_calls += 1
+        return httpx.Response(503, json={"error": {"message": "Unavailable"}})
+
+    scorer2 = SemanticScorer(
+        llm_provider=GeminiLLMClient(
+            api_key="fake_key",
+            client=httpx.AsyncClient(transport=httpx.MockTransport(upstream_503_handler)),
+        ),
+        batch_size=10,
+    )
+    res2, fallback2 = await scorer2.evaluate_candidates_with_status(
+        candidates, sample_profile_content, language="pl"
+    )
+    assert fallback2 is True
+    assert len(res2) == 15
+    # Only Batch 1 attempted Gemini models; Batch 2 was skipped via fail-fast
+    assert upstream_calls == len(GeminiLLMClient.DEFAULT_MODELS) * 2
+
+
+@pytest.mark.asyncio
+async def test_create_recommendation_run_sets_is_fallback_on_llm_failure(
+    test_db: Session,
+    monkeypatch,
+):
+    monkeypatch.setattr(GeminiLLMClient, "_cached_working_model", None)
+
+    async def no_sleep(_):
+        return None
+
+    monkeypatch.setattr("app.integrations.llm.gemini.asyncio.sleep", no_sleep)
+
+    taste_profile = TasteProfile(
+        version="v1_fallback",
+        profile_json=json.dumps(
+            {
+                "summary": "Crime fan",
+                "genres": [{"name": "Crime", "weight": 0.9, "confidence": 0.9}],
+                "themes": [],
+                "directors_or_creators": [],
+                "anti_preferences": [],
+                "temporary_interests": [],
+            }
+        ),
+        active=True,
+    )
+    test_db.add(taste_profile)
+    test_db.commit()
+
+    class MockDisc(DiscoveryService):
+        def __init__(self):
+            pass
+
+        async def discover_candidates(self, *args, **kwargs):
+            return [
+                CandidateItem(
+                    tmdb_id=111,
+                    media_type="movie",
+                    title="Fallback Movie",
+                    genres=["Crime"],
+                    vote_average=8.1,
+                    source_strategy="profile_genres",
+                ),
+                CandidateItem(
+                    tmdb_id=222,
+                    media_type="show",
+                    title="Fallback Show",
+                    genres=["Crime"],
+                    vote_average=8.4,
+                    source_strategy="profile_genres",
+                ),
+            ]
+
+    mock_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda req: httpx.Response(503, json={"error": {"message": "Down"}})
+        )
+    )
+    service = RecommendationService(
+        discovery_service=MockDisc(),
+        llm_provider=GeminiLLMClient(api_key="fake_key", client=mock_client),
+    )
+
+    run = await service.create_recommendation_run(
+        test_db, RecommendationRunCreateRequest(movie_limit=1, show_limit=1)
+    )
+    assert run.status == "completed"
+    assert run.is_fallback is True
+    assert run.progress_step == 3
+    assert run.progress_total == 3
+
+    schema = service.to_read_schema(run)
+    assert schema.is_fallback is True
+    assert len(schema.recommendations) == 2
+
+
+@pytest.mark.asyncio
+async def test_init_and_execute_recommendation_run_short_sessions(tmp_path):
+    db_path = tmp_path / "bg_run.db"
+    engine = create_engine(f"sqlite:///{db_path}")
+    Base.metadata.create_all(engine)
+    session_factory = sessionmaker(bind=engine)
+
+    with session_factory() as db:
+        db.add(
+            TasteProfile(
+                version="v1_bg",
+                profile_json=json.dumps(
+                    {
+                        "summary": "Crime fan",
+                        "genres": [{"name": "Crime", "weight": 0.9, "confidence": 0.9}],
+                        "themes": [],
+                        "directors_or_creators": [],
+                        "anti_preferences": [],
+                        "temporary_interests": [],
+                    }
+                ),
+                active=True,
+            )
+        )
+        db.commit()
+
+    class MockDisc(DiscoveryService):
+        def __init__(self):
+            pass
+
+        async def get_favorites_from_db(self, db: Session, limit: int = 10):
+            return []
+
+        async def discover_candidates(self, *args, **kwargs):
+            return [
+                CandidateItem(
+                    tmdb_id=333,
+                    media_type="movie",
+                    title="BG Movie",
+                    genres=["Crime"],
+                    vote_average=8.2,
+                    source_strategy="profile_genres",
+                ),
+                CandidateItem(
+                    tmdb_id=444,
+                    media_type="show",
+                    title="BG Show",
+                    genres=["Crime"],
+                    vote_average=8.5,
+                    source_strategy="profile_genres",
+                ),
+            ]
+
+    service = RecommendationService(
+        discovery_service=MockDisc(),
+        llm_provider=MockLLM(),
+    )
+    req = RecommendationRunCreateRequest(movie_limit=1, show_limit=1)
+
+    with session_factory() as db:
+        pending_run = service.init_recommendation_run(db, req)
+        assert pending_run.status == "pending"
+        assert pending_run.progress_step == 0
+        run_id = pending_run.id
+
+    completed_run = await service.execute_recommendation_run(
+        run_id=run_id,
+        request=req,
+        session_factory=session_factory,
+    )
+    assert completed_run.status == "completed"
+    assert completed_run.is_fallback is False
+    assert completed_run.progress_step == 3
+    assert completed_run.progress_total == 3
 

@@ -4,15 +4,18 @@ import logging
 import re
 import urllib.parse
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from sqlalchemy import desc, select
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
+from app.core.database import SessionLocal
 from app.core.errors import (
+    AuthRequiredException,
     InvalidStateException,
     NotFoundException,
+    RateLimitedException,
     UpstreamErrorException,
 )
 from app.integrations.llm.base import LLMProvider
@@ -278,8 +281,15 @@ class RuleBasedRanker:
 class SemanticScorer:
     """Interacts with LLMProvider to evaluate semantic fit, reasons, and risks for candidates."""
 
-    def __init__(self, llm_provider: Optional[LLMProvider] = None):
+    DEFAULT_BATCH_SIZE: int = 10
+
+    def __init__(
+        self,
+        llm_provider: Optional[LLMProvider] = None,
+        batch_size: int = DEFAULT_BATCH_SIZE,
+    ):
         self.llm_provider = llm_provider or GeminiLLMClient()
+        self.batch_size = max(1, batch_size)
 
     def _create_prompt(
         self,
@@ -363,70 +373,148 @@ Guidelines:
 """
         return prompt, system_instruction
 
+    @staticmethod
+    def _build_fallback_evaluation(
+        idx: int,
+        cand: CandidateItem,
+        language: Optional[str] = None,
+    ) -> LLMRecommendationEvaluation:
+        """Builds a deterministic heuristic evaluation when LLM evaluation is unavailable."""
+        rule_score = min(95.0, max(60.0, cand.vote_average * 10.0))
+        default_genre = "serial" if cand.media_type == "show" else "film"
+        genres_str = ", ".join(cand.genres[:2]) if cand.genres else default_genre
+        if cand.is_wildcard:
+            if language == "en":
+                reason = (
+                    f"Surprise Me selection: critically acclaimed title ({genres_str}) "
+                    f"with TMDB rating {cand.vote_average} to broaden your horizons."
+                )
+                pos = ["Surprise Me / Wildcard", f"TMDB rating: {cand.vote_average}"]
+            else:
+                reason = (
+                    f"Tytuł 'Zaskocz mnie': wysoko oceniany ({genres_str}) "
+                    f"z oceną TMDB {cand.vote_average}, na poszerzenie horyzontów."
+                )
+                pos = ["Kategoria 'Zaskocz mnie'", f"Ocena TMDB: {cand.vote_average}"]
+        else:
+            if language == "en":
+                reason = (
+                    f"Title matching your taste profile ({genres_str}) "
+                    f"with TMDB rating {cand.vote_average}."
+                )
+                pos = [f"Genre alignment: {genres_str}"]
+            else:
+                reason = (
+                    f"Tytuł dopasowany do preferencji gatunkowych ({genres_str}) "
+                    f"z oceną TMDB ({cand.vote_average})."
+                )
+                pos = [f"Dopasowanie gatunkowe: {genres_str}"]
+
+        return LLMRecommendationEvaluation(
+            candidate_index=idx,
+            match_score=rule_score,
+            confidence=0.85,
+            positive_factors=pos,
+            risks=[],
+            reason=reason,
+        )
+
+    async def evaluate_candidates_with_status(
+        self,
+        candidates: List[CandidateItem],
+        profile: TasteProfileContent,
+        language: Optional[str] = None,
+        batch_size: Optional[int] = None,
+    ) -> Tuple[Dict[int, LLMRecommendationEvaluation], bool]:
+        """Evaluates candidates in batches via LLM with partial-error & fail-fast fallback.
+
+        Returns a tuple of (evaluations_by_index, used_fallback).
+        """
+        if not candidates:
+            return {}, False
+
+        effective_batch_size = max(1, batch_size or self.batch_size)
+        results: Dict[int, LLMRecommendationEvaluation] = {}
+        used_fallback = False
+        fail_fast_triggered = False
+
+        for batch_start in range(0, len(candidates), effective_batch_size):
+            batch = candidates[batch_start : batch_start + effective_batch_size]
+            if fail_fast_triggered:
+                for local_idx, cand in enumerate(batch):
+                    global_idx = batch_start + local_idx
+                    results[global_idx] = self._build_fallback_evaluation(
+                        global_idx, cand, language=language
+                    )
+                continue
+
+            prompt, system_instruction = self._create_prompt(batch, profile, language=language)
+            try:
+                raw_response = await self.llm_provider.generate_structured(
+                    prompt=prompt,
+                    system_instruction=system_instruction,
+                )
+                parsed = LLMEvaluationBatchResponse.model_validate(raw_response)
+                batch_evals: Dict[int, LLMRecommendationEvaluation] = {}
+                for ev in parsed.evaluations:
+                    if 0 <= ev.candidate_index < len(batch):
+                        global_idx = batch_start + ev.candidate_index
+                        batch_evals[global_idx] = ev.model_copy(
+                            update={"candidate_index": global_idx}
+                        )
+                for local_idx, cand in enumerate(batch):
+                    global_idx = batch_start + local_idx
+                    if global_idx in batch_evals:
+                        results[global_idx] = batch_evals[global_idx]
+                    else:
+                        results[global_idx] = self._build_fallback_evaluation(
+                            global_idx, cand, language=language
+                        )
+            except (AuthRequiredException, RateLimitedException, UpstreamErrorException) as e:
+                logger.warning(
+                    "LLM upstream error on batch %d-%d: %s. Failing fast to heuristic fallback.",
+                    batch_start,
+                    batch_start + len(batch) - 1,
+                    e,
+                )
+                used_fallback = True
+                fail_fast_triggered = True
+                for local_idx, cand in enumerate(batch):
+                    global_idx = batch_start + local_idx
+                    results[global_idx] = self._build_fallback_evaluation(
+                        global_idx, cand, language=language
+                    )
+            except Exception as e:
+                logger.warning(
+                    "LLM evaluation failed on batch %d-%d: %s. Using heuristic fallback for batch.",
+                    batch_start,
+                    batch_start + len(batch) - 1,
+                    e,
+                )
+                used_fallback = True
+                for local_idx, cand in enumerate(batch):
+                    global_idx = batch_start + local_idx
+                    results[global_idx] = self._build_fallback_evaluation(
+                        global_idx, cand, language=language
+                    )
+
+        return results, used_fallback
+
     async def evaluate_candidates(
         self,
         candidates: List[CandidateItem],
         profile: TasteProfileContent,
         language: Optional[str] = None,
+        batch_size: Optional[int] = None,
     ) -> Dict[int, LLMRecommendationEvaluation]:
-        """Calls LLM to evaluate candidates and returns map of candidate_index -> evaluation."""
-        if not candidates:
-            return {}
-
-        prompt, system_instruction = self._create_prompt(candidates, profile, language=language)
-
-        try:
-            raw_response = await self.llm_provider.generate_structured(
-                prompt=prompt,
-                system_instruction=system_instruction,
-            )
-            parsed = LLMEvaluationBatchResponse.model_validate(raw_response)
-            return {ev.candidate_index: ev for ev in parsed.evaluations}
-        except Exception as e:
-            logger.warning(
-                "LLM evaluation failed or returned malformed JSON: %s. Using heuristic fallback.", e
-            )
-            # Fallback heuristic evaluations
-            fallback_map: Dict[int, LLMRecommendationEvaluation] = {}
-            for idx, cand in enumerate(candidates):
-                rule_score = min(95.0, max(60.0, cand.vote_average * 10.0))
-                genres_str = ", ".join(cand.genres[:2]) if cand.genres else "film"
-                if cand.is_wildcard:
-                    if language == "en":
-                        reason = (
-                            f"Surprise Me selection: critically acclaimed title ({genres_str}) "
-                            f"with TMDB rating {cand.vote_average} to broaden your horizons."
-                        )
-                        pos = ["Surprise Me / Wildcard", f"TMDB rating: {cand.vote_average}"]
-                    else:
-                        reason = (
-                            f"Tytuł 'Zaskocz mnie': wysoko oceniany ({genres_str}) "
-                            f"z oceną TMDB {cand.vote_average}, na poszerzenie horyzontów."
-                        )
-                        pos = ["Kategoria 'Zaskocz mnie'", f"Ocena TMDB: {cand.vote_average}"]
-                else:
-                    if language == "en":
-                        reason = (
-                            f"Title matching your taste profile ({genres_str}) "
-                            f"with TMDB rating {cand.vote_average}."
-                        )
-                        pos = [f"Genre alignment: {genres_str}"]
-                    else:
-                        reason = (
-                            f"Tytuł dopasowany do preferencji gatunkowych ({genres_str}) "
-                            f"z oceną TMDB ({cand.vote_average})."
-                        )
-                        pos = [f"Dopasowanie gatunkowe: {genres_str}"]
-
-                fallback_map[idx] = LLMRecommendationEvaluation(
-                    candidate_index=idx,
-                    match_score=rule_score,
-                    confidence=0.85,
-                    positive_factors=pos,
-                    risks=[],
-                    reason=reason,
-                )
-            return fallback_map
+        """Calls LLM in batches to evaluate candidates and returns candidate_index -> evaluation."""
+        results, _ = await self.evaluate_candidates_with_status(
+            candidates=candidates,
+            profile=profile,
+            language=language,
+            batch_size=batch_size,
+        )
+        return results
 
 
 class DiversificationService:
@@ -543,6 +631,296 @@ class RecommendationService:
         content = TasteProfileContent.model_validate_json(profile_model.profile_json)
         return profile_model, content
 
+    def init_recommendation_run(
+        self,
+        db: Session,
+        request: Optional[RecommendationRunCreateRequest] = None,
+    ) -> RecommendationRun:
+        """Validates active profile and creates a pending RecommendationRun record."""
+        req = request or RecommendationRunCreateRequest()
+        profile_model, _ = self.get_active_profile(
+            db, force_version=req.force_profile_version
+        )
+        run = RecommendationRun(
+            status="pending",
+            is_fallback=False,
+            progress_step=0,
+            progress_total=3,
+            progress_message=None,
+            profile_version=profile_model.version,
+            model_provider=self.llm_provider.provider_name,
+            model_name=self.llm_provider.model_name,
+            parameters_json=json.dumps(req.model_dump(), ensure_ascii=False),
+        )
+        db.add(run)
+        db.commit()
+        db.refresh(run)
+        return run
+
+    def _build_evaluated_pairs(
+        self,
+        candidates: List[CandidateItem],
+        evals_map: Dict[int, LLMRecommendationEvaluation],
+        language: str,
+    ) -> List[Tuple[CandidateItem, LLMRecommendationEvaluation]]:
+        """Pairs each candidate with its LLM evaluation or deterministic fallback."""
+        pairs: List[Tuple[CandidateItem, LLMRecommendationEvaluation]] = []
+        for idx, cand in enumerate(candidates):
+            ev = evals_map.get(idx)
+            if not ev:
+                ev = SemanticScorer._build_fallback_evaluation(idx, cand, language=language)
+            pairs.append((cand, ev))
+        return pairs
+
+    async def _hydrate_trailers(
+        self, final_selection: List[Tuple[CandidateItem, LLMRecommendationEvaluation]]
+    ) -> None:
+        """Fetches trailers concurrently for the final selected candidates."""
+        sem_trailers = asyncio.Semaphore(5)
+
+        async def hydrate_trailer(cand: CandidateItem) -> None:
+            if not cand.tmdb_id:
+                return
+            async with sem_trailers:
+                try:
+                    if cand.media_type == "movie":
+                        vid_res = await self.discovery.tmdb.get_movie_videos(cand.tmdb_id)
+                    else:
+                        vid_res = await self.discovery.tmdb.get_show_videos(cand.tmdb_id)
+                    best = self.discovery.tmdb.extract_best_trailer(vid_res)
+                    if best:
+                        cand.trailer_key = best["trailer_key"]
+                        cand.trailer_url = best["trailer_url"]
+                except Exception as e:
+                    logger.debug(
+                        "Failed fetching trailer for %s (%d): %s", cand.title, cand.tmdb_id, e
+                    )
+
+        await asyncio.gather(*(hydrate_trailer(cand) for cand, _ in final_selection))
+
+    @staticmethod
+    def _persist_final_selection(
+        db: Session,
+        run: RecommendationRun,
+        final_selection: List[Tuple[CandidateItem, LLMRecommendationEvaluation]],
+        movies_count: int,
+        shows_count: int,
+        profile_version: str,
+        target_lang: str,
+        is_fallback: bool,
+    ) -> None:
+        """Upserts MediaItems, creates Recommendation rows, and marks run completed."""
+        for cand, ev in final_selection:
+            media_item = db.execute(
+                select(MediaItem).where(
+                    MediaItem.media_type == cand.media_type,
+                    MediaItem.tmdb_id == cand.tmdb_id,
+                )
+            ).scalar_one_or_none()
+
+            if not media_item:
+                media_item = MediaItem(
+                    media_type=cand.media_type,
+                    title=cand.title,
+                    year=cand.year,
+                    tmdb_id=cand.tmdb_id,
+                    imdb_id=cand.imdb_id,
+                    metadata_json=json.dumps(
+                        {
+                            "overview": cand.overview,
+                            "genres": cand.genres,
+                            "director_or_creator": cand.director_or_creator,
+                            "poster_path": cand.poster_path,
+                            "vote_average": cand.vote_average,
+                            "vote_count": cand.vote_count,
+                            "trailer_key": cand.trailer_key,
+                            "trailer_url": cand.trailer_url,
+                        },
+                        ensure_ascii=False,
+                    ),
+                )
+                db.add(media_item)
+                db.flush()
+            elif cand.trailer_key:
+                meta = {}
+                if media_item.metadata_json:
+                    try:
+                        meta = json.loads(media_item.metadata_json)
+                    except Exception:
+                        meta = {}
+                if not meta.get("trailer_key"):
+                    meta["trailer_key"] = cand.trailer_key
+                    meta["trailer_url"] = cand.trailer_url
+                    media_item.metadata_json = json.dumps(meta, ensure_ascii=False)
+
+            recommendation = Recommendation(
+                run_id=run.id,
+                media_item_id=media_item.id,
+                match_score=ev.match_score,
+                confidence=ev.confidence,
+                reason=ev.reason,
+                positive_factors_json=json.dumps(ev.positive_factors, ensure_ascii=False),
+                risks_json=json.dumps(ev.risks, ensure_ascii=False),
+                status="pending",
+                is_wildcard=cand.is_wildcard,
+            )
+            db.add(recommendation)
+
+        run.status = "completed"
+        run.is_fallback = is_fallback
+        run.progress_step = 3
+        run.progress_total = 3
+        run.progress_message = "3/3"
+        if target_lang == "en":
+            run.summary = (
+                f"Successfully generated {movies_count} movies "
+                f"and {shows_count} TV shows based on taste profile "
+                f"{profile_version}."
+            )
+        else:
+            run.summary = (
+                f"Wygenerowano pomyślnie {movies_count} filmów i "
+                f"{shows_count} seriali w oparciu o profil "
+                f"{profile_version}."
+            )
+
+    async def execute_recommendation_run(
+        self,
+        run_id: int,
+        request: Optional[RecommendationRunCreateRequest] = None,
+        session_factory: Callable[[], Session] = SessionLocal,
+    ) -> RecommendationRun:
+        """Executes recommendation pipeline for a pending run using short DB sessions."""
+        req = request or RecommendationRunCreateRequest()
+        target_lang = req.language or settings.DEFAULT_LANGUAGE
+
+        try:
+            # Step 1: Load profile & favorites, mark running (short session)
+            with session_factory() as db:
+                run = self.get_run(db, run_id)
+                profile_model, profile_content = self.get_active_profile(
+                    db, force_version=req.force_profile_version
+                )
+                profile_version = profile_model.version
+                favorites = await self.discovery.get_favorites_from_db(db, limit=10)
+                run.status = "running"
+                run.progress_step = 1
+                run.progress_total = 3
+                run.progress_message = "1/3"
+                db.commit()
+
+            exclude_anim = any("anim" in g.lower() for g in req.exclude_genres) or any(
+                "anim" in a.lower() for a in profile_content.anti_preferences
+            )
+
+            # External TMDB discovery (no DB session open)
+            candidates = await self.discovery.discover_candidates(
+                db=None,
+                profile=profile_content,
+                exclude_genres=req.exclude_genres,
+                language=target_lang,
+                favorites=favorites,
+            )
+            if not candidates:
+                raise UpstreamErrorException(
+                    message=(
+                        "Nie udało się pobrać kandydatów z TMDB. "
+                        "Sprawdź połączenie z Internetem oraz konfigurację TMDB_API_KEY."
+                    )
+                )
+
+            # Step 2: Load anti-recommendation exclusions & update progress (short session)
+            with session_factory() as db:
+                anti_filter = AntiRecommendationFilter.load_from_db(
+                    db=db, exclude_animation=exclude_anim
+                )
+                run = self.get_run(db, run_id)
+                run.progress_step = 2
+                run.progress_message = "2/3"
+                db.commit()
+
+            filtered_candidates = anti_filter.filter(candidates)
+            ranker = RuleBasedRanker()
+            top_movies, top_shows = ranker.select_top_candidates(
+                candidates=filtered_candidates,
+                profile=profile_content,
+                movie_limit=25,
+                show_limit=15,
+            )
+
+            # External batched LLM evaluation (no DB session open)
+            (
+                movie_evals_map,
+                movie_fallback,
+            ) = await self.semantic_scorer.evaluate_candidates_with_status(
+                candidates=top_movies,
+                profile=profile_content,
+                language=target_lang,
+            )
+            (
+                show_evals_map,
+                show_fallback,
+            ) = await self.semantic_scorer.evaluate_candidates_with_status(
+                candidates=top_shows,
+                profile=profile_content,
+                language=target_lang,
+            )
+            used_fallback = movie_fallback or show_fallback
+
+            evaluated_movies = self._build_evaluated_pairs(top_movies, movie_evals_map, target_lang)
+            evaluated_shows = self._build_evaluated_pairs(top_shows, show_evals_map, target_lang)
+
+            # Step 3: Update progress, diversify, fetch trailers, persist (short sessions)
+            with session_factory() as db:
+                run = self.get_run(db, run_id)
+                run.progress_step = 3
+                run.progress_message = "3/3"
+                db.commit()
+
+            final_movies = DiversificationService.diversify(
+                evaluated_movies,
+                limit=req.movie_limit,
+                max_per_director=2,
+                include_wildcards=req.include_wildcards,
+            )
+            final_shows = DiversificationService.diversify(
+                evaluated_shows,
+                limit=req.show_limit,
+                max_per_director=2,
+                include_wildcards=req.include_wildcards,
+            )
+            final_selection = final_movies + final_shows
+            await self._hydrate_trailers(final_selection)
+
+            with session_factory() as db:
+                run = self.get_run(db, run_id)
+                self._persist_final_selection(
+                    db=db,
+                    run=run,
+                    final_selection=final_selection,
+                    movies_count=len(final_movies),
+                    shows_count=len(final_shows),
+                    profile_version=profile_version,
+                    target_lang=target_lang,
+                    is_fallback=used_fallback,
+                )
+                db.commit()
+                db.refresh(run)
+                return run
+
+        except Exception as e:
+            with session_factory() as db:
+                run = db.execute(
+                    select(RecommendationRun).where(RecommendationRun.id == run_id)
+                ).scalar_one_or_none()
+                if run:
+                    run.status = "failed"
+                    run.summary = f"Błąd generowania rekomendacji: {str(e)}"
+                    run.progress_message = str(e)[:250]
+                    db.commit()
+            logger.exception("Failed recommendation run %d: %s", run_id, e)
+            raise
+
     async def create_recommendation_run(
         self,
         db: Session,
@@ -553,27 +931,20 @@ class RecommendationService:
         profile_model, profile_content = self.get_active_profile(
             db, force_version=req.force_profile_version
         )
-
-        # 1. Initialize pending run record
-        run = RecommendationRun(
-            status="pending",
-            profile_version=profile_model.version,
-            model_provider=self.llm_provider.provider_name,
-            model_name=self.llm_provider.model_name,
-            parameters_json=json.dumps(req.model_dump(), ensure_ascii=False),
-        )
-        db.add(run)
-        db.commit()
-        db.refresh(run)
+        run = self.init_recommendation_run(db, req)
 
         try:
-            # 2. Check animation exclusion from anti-preferences or request
+            run.status = "running"
+            run.progress_step = 1
+            run.progress_total = 3
+            run.progress_message = "1/3"
+            db.commit()
+
             exclude_anim = any("anim" in g.lower() for g in req.exclude_genres) or any(
                 "anim" in a.lower() for a in profile_content.anti_preferences
             )
             target_lang = req.language or settings.DEFAULT_LANGUAGE
 
-            # 3. Discover candidates from TMDB
             candidates = await self.discovery.discover_candidates(
                 db=db,
                 profile=profile_content,
@@ -588,13 +959,11 @@ class RecommendationService:
                     )
                 )
 
-            # 4. Anti-recommendation filtering
             anti_filter = AntiRecommendationFilter.load_from_db(
                 db=db, exclude_animation=exclude_anim
             )
             filtered_candidates = anti_filter.filter(candidates)
 
-            # 5. Rule-based pre-ranking
             ranker = RuleBasedRanker()
             top_movies, top_shows = ranker.select_top_candidates(
                 candidates=filtered_candidates,
@@ -603,113 +972,35 @@ class RecommendationService:
                 show_limit=15,
             )
 
-            # 6. LLM Semantic evaluation (evaluated separately to guarantee full coverage)
-            movie_evals_map = await self.semantic_scorer.evaluate_candidates(
+            run.progress_step = 2
+            run.progress_message = "2/3"
+            db.commit()
+
+            (
+                movie_evals_map,
+                movie_fallback,
+            ) = await self.semantic_scorer.evaluate_candidates_with_status(
                 candidates=top_movies,
                 profile=profile_content,
                 language=target_lang,
             )
-            show_evals_map = await self.semantic_scorer.evaluate_candidates(
+            (
+                show_evals_map,
+                show_fallback,
+            ) = await self.semantic_scorer.evaluate_candidates_with_status(
                 candidates=top_shows,
                 profile=profile_content,
                 language=target_lang,
             )
+            used_fallback = movie_fallback or show_fallback
 
-            evaluated_movies: List[Tuple[CandidateItem, LLMRecommendationEvaluation]] = []
-            for idx, cand in enumerate(top_movies):
-                ev = movie_evals_map.get(idx)
-                if not ev:
-                    g_sub = ", ".join(cand.genres[:2]) if cand.genres else "film"
-                    if cand.is_wildcard:
-                        if target_lang == "en":
-                            pos_factors = [
-                                "Surprise Me / Wildcard",
-                                f"TMDB rating: {cand.vote_average}",
-                            ]
-                            fallback_reason = (
-                                f"Surprise Me selection: highly acclaimed title ({g_sub}) "
-                                f"with TMDB rating {cand.vote_average} to broaden your horizons."
-                            )
-                        else:
-                            pos_factors = [
-                                "Kategoria 'Zaskocz mnie'",
-                                f"Ocena TMDB: {cand.vote_average}",
-                            ]
-                            fallback_reason = (
-                                f"Film z kategorii 'Zaskocz mnie': tytuł ({g_sub}) z oceną "
-                                f"TMDB {cand.vote_average}, wybrany na poszerzenie horyzontów."
-                            )
-                    else:
-                        if target_lang == "en":
-                            pos_factors = [f"Genre alignment: {g_sub}"]
-                            fallback_reason = (
-                                "Recommended title based on taste profile and "
-                                f"TMDB rating ({cand.vote_average})."
-                            )
-                        else:
-                            pos_factors = [f"Dopasowanie gatunkowe: {g_sub}"]
-                            fallback_reason = (
-                                "Film polecany na podstawie profilu gustu oraz "
-                                f"oceny TMDB ({cand.vote_average})."
-                            )
-                    ev = LLMRecommendationEvaluation(
-                        candidate_index=idx,
-                        match_score=min(95.0, max(60.0, cand.vote_average * 10.0)),
-                        confidence=0.85,
-                        positive_factors=pos_factors,
-                        risks=[],
-                        reason=fallback_reason,
-                    )
-                evaluated_movies.append((cand, ev))
+            evaluated_movies = self._build_evaluated_pairs(top_movies, movie_evals_map, target_lang)
+            evaluated_shows = self._build_evaluated_pairs(top_shows, show_evals_map, target_lang)
 
-            evaluated_shows: List[Tuple[CandidateItem, LLMRecommendationEvaluation]] = []
-            for idx, cand in enumerate(top_shows):
-                ev = show_evals_map.get(idx)
-                if not ev:
-                    g_sub = ", ".join(cand.genres[:2]) if cand.genres else "serial"
-                    if cand.is_wildcard:
-                        if target_lang == "en":
-                            pos_factors = [
-                                "Surprise Me / Wildcard",
-                                f"TMDB rating: {cand.vote_average}",
-                            ]
-                            fallback_reason = (
-                                f"Surprise Me selection: highly acclaimed TV show ({g_sub}) "
-                                f"with TMDB rating {cand.vote_average} to broaden your horizons."
-                            )
-                        else:
-                            pos_factors = [
-                                "Kategoria 'Zaskocz mnie'",
-                                f"Ocena TMDB: {cand.vote_average}",
-                            ]
-                            fallback_reason = (
-                                f"Serial z kategorii 'Zaskocz mnie': tytuł ({g_sub}) z oceną "
-                                f"TMDB {cand.vote_average}, wybrany na poszerzenie horyzontów."
-                            )
-                    else:
-                        if target_lang == "en":
-                            pos_factors = [f"Genre alignment: {g_sub}"]
-                            fallback_reason = (
-                                "Recommended TV show based on taste profile and "
-                                f"TMDB rating ({cand.vote_average})."
-                            )
-                        else:
-                            pos_factors = [f"Dopasowanie gatunkowe: {g_sub}"]
-                            fallback_reason = (
-                                "Serial polecany na podstawie profilu gustu oraz "
-                                f"oceny TMDB ({cand.vote_average})."
-                            )
-                    ev = LLMRecommendationEvaluation(
-                        candidate_index=idx,
-                        match_score=min(95.0, max(60.0, cand.vote_average * 10.0)),
-                        confidence=0.85,
-                        positive_factors=pos_factors,
-                        risks=[],
-                        reason=fallback_reason,
-                    )
-                evaluated_shows.append((cand, ev))
+            run.progress_step = 3
+            run.progress_message = "3/3"
+            db.commit()
 
-            # 7. Diversification & final selection (10 movies, 5 shows)
             final_movies = DiversificationService.diversify(
                 evaluated_movies,
                 limit=req.movie_limit,
@@ -723,105 +1014,18 @@ class RecommendationService:
                 include_wildcards=req.include_wildcards,
             )
             final_selection = final_movies + final_shows
+            await self._hydrate_trailers(final_selection)
 
-            # Fetch trailers for final selection concurrently
-            sem_trailers = asyncio.Semaphore(5)
-
-            async def hydrate_trailer(cand: CandidateItem) -> None:
-                if not cand.tmdb_id:
-                    return
-                async with sem_trailers:
-                    try:
-                        if cand.media_type == "movie":
-                            vid_res = await self.discovery.tmdb.get_movie_videos(cand.tmdb_id)
-                        else:
-                            vid_res = await self.discovery.tmdb.get_show_videos(cand.tmdb_id)
-                        best = self.discovery.tmdb.extract_best_trailer(vid_res)
-                        if best:
-                            cand.trailer_key = best["trailer_key"]
-                            cand.trailer_url = best["trailer_url"]
-                    except Exception as e:
-                        logger.debug(
-                            "Failed fetching trailer for %s (%d): %s", cand.title, cand.tmdb_id, e
-                        )
-
-            await asyncio.gather(*(hydrate_trailer(cand) for cand, _ in final_selection))
-
-            # 8. Save/Upsert MediaItems and Recommendations in SQLite
-            for cand, ev in final_selection:
-                # Find or create MediaItem
-                media_item = db.execute(
-                    select(MediaItem).where(
-                        MediaItem.media_type == cand.media_type,
-                        MediaItem.tmdb_id == cand.tmdb_id,
-                    )
-                ).scalar_one_or_none()
-
-                if not media_item:
-                    media_item = MediaItem(
-                        media_type=cand.media_type,
-                        title=cand.title,
-                        year=cand.year,
-                        tmdb_id=cand.tmdb_id,
-                        imdb_id=cand.imdb_id,
-                        metadata_json=json.dumps(
-                            {
-                                "overview": cand.overview,
-                                "genres": cand.genres,
-                                "director_or_creator": cand.director_or_creator,
-                                "poster_path": cand.poster_path,
-                                "vote_average": cand.vote_average,
-                                "vote_count": cand.vote_count,
-                                "trailer_key": cand.trailer_key,
-                                "trailer_url": cand.trailer_url,
-                            },
-                            ensure_ascii=False,
-                        ),
-                    )
-                    db.add(media_item)
-                    db.flush()
-                else:
-                    # Update metadata_json if trailer is newly discovered
-                    if cand.trailer_key:
-                        meta = {}
-                        if media_item.metadata_json:
-                            try:
-                                meta = json.loads(media_item.metadata_json)
-                            except Exception:
-                                meta = {}
-                        if not meta.get("trailer_key"):
-                            meta["trailer_key"] = cand.trailer_key
-                            meta["trailer_url"] = cand.trailer_url
-                            media_item.metadata_json = json.dumps(meta, ensure_ascii=False)
-
-                # Add Recommendation
-                recommendation = Recommendation(
-                    run_id=run.id,
-                    media_item_id=media_item.id,
-                    match_score=ev.match_score,
-                    confidence=ev.confidence,
-                    reason=ev.reason,
-                    positive_factors_json=json.dumps(ev.positive_factors, ensure_ascii=False),
-                    risks_json=json.dumps(ev.risks, ensure_ascii=False),
-                    status="pending",
-                    is_wildcard=cand.is_wildcard,
-                )
-                db.add(recommendation)
-
-            # 9. Update run status to completed
-            run.status = "completed"
-            if target_lang == "en":
-                run.summary = (
-                    f"Successfully generated {len(final_movies)} movies "
-                    f"and {len(final_shows)} TV shows based on taste profile "
-                    f"{profile_model.version}."
-                )
-            else:
-                run.summary = (
-                    f"Wygenerowano pomyślnie {len(final_movies)} filmów i "
-                    f"{len(final_shows)} seriali w oparciu o profil "
-                    f"{profile_model.version}."
-                )
+            self._persist_final_selection(
+                db=db,
+                run=run,
+                final_selection=final_selection,
+                movies_count=len(final_movies),
+                shows_count=len(final_shows),
+                profile_version=profile_model.version,
+                target_lang=target_lang,
+                is_fallback=used_fallback,
+            )
             db.commit()
             db.refresh(run)
             return run
@@ -830,6 +1034,7 @@ class RecommendationService:
             db.rollback()
             run.status = "failed"
             run.summary = f"Błąd generowania rekomendacji: {str(e)}"
+            run.progress_message = str(e)[:250]
             db.commit()
             logger.exception("Failed recommendation run %d: %s", run.id, e)
             raise
@@ -943,6 +1148,10 @@ class RecommendationService:
         return RecommendationRunRead(
             id=run.id,
             status=run.status,
+            is_fallback=bool(getattr(run, "is_fallback", False)),
+            progress_step=getattr(run, "progress_step", 0),
+            progress_total=getattr(run, "progress_total", 3),
+            progress_message=getattr(run, "progress_message", None),
             created_at=run.created_at,
             profile_version=run.profile_version,
             model_provider=run.model_provider,

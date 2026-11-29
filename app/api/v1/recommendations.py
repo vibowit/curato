@@ -1,10 +1,10 @@
 import logging
 from typing import Annotated, List
 
-from fastapi import APIRouter, Depends, Query, status
+from fastapi import APIRouter, BackgroundTasks, Depends, Query, status
 from sqlalchemy.orm import Session
 
-from app.core.database import get_db
+from app.core.database import SessionLocal, get_db
 from app.schemas.recommendation import (
     RecommendationRunCreateRequest,
     RecommendationRunRead,
@@ -22,19 +22,42 @@ def get_recommendation_service() -> RecommendationService:
     return RecommendationService()
 
 
+async def _run_recommendation_pipeline(
+    service: RecommendationService,
+    run_id: int,
+    request: RecommendationRunCreateRequest,
+) -> None:
+    """Executes recommendation generation in background using short-lived DB sessions."""
+    try:
+        await service.execute_recommendation_run(
+            run_id=run_id,
+            request=request,
+            session_factory=SessionLocal,
+        )
+    except Exception as exc:
+        logger.exception("Background recommendation run %d failed: %s", run_id, exc)
+
+
 @router.post(
     "",
     response_model=RecommendationRunRead,
-    status_code=status.HTTP_201_CREATED,
-    summary="Generate a new recommendation edition",
+    status_code=status.HTTP_202_ACCEPTED,
+    summary="Start generating a new recommendation edition in the background",
 )
 async def create_recommendation_run(
     request: RecommendationRunCreateRequest,
+    background_tasks: BackgroundTasks,
     db: Annotated[Session, Depends(get_db)],
     service: Annotated[RecommendationService, Depends(get_recommendation_service)],
 ) -> RecommendationRunRead:
-    """Executes recommendation pipeline using active taste profile and TMDB candidates."""
-    run = await service.create_recommendation_run(db=db, request=request)
+    """Initializes a recommendation run and schedules background generation."""
+    run = service.init_recommendation_run(db=db, request=request)
+    background_tasks.add_task(
+        _run_recommendation_pipeline,
+        service=service,
+        run_id=run.id,
+        request=request,
+    )
     return service.to_read_schema(run)
 
 
@@ -75,6 +98,10 @@ def list_recommendation_runs(
             model_provider=run.model_provider,
             model_name=run.model_name,
             summary=run.summary,
+            is_fallback=run.is_fallback,
+            progress_step=run.progress_step,
+            progress_total=run.progress_total,
+            progress_message=run.progress_message,
             recommendations_count=len(run.recommendations),
         )
         for run in runs

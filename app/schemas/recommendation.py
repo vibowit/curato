@@ -124,6 +124,10 @@ class RecommendationRunRead(BaseModel):
 
     id: int
     status: str
+    is_fallback: bool = False
+    progress_step: int = 0
+    progress_total: int = 3
+    progress_message: Optional[str] = None
     created_at: datetime
     profile_version: Optional[str] = None
     model_provider: Optional[str] = None
@@ -140,6 +144,10 @@ class RecommendationRunSummary(BaseModel):
 
     id: int
     status: str
+    is_fallback: bool = False
+    progress_step: int = 0
+    progress_total: int = 3
+    progress_message: Optional[str] = None
     created_at: datetime
     profile_version: Optional[str] = None
     model_provider: Optional[str] = None

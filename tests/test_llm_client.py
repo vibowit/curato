@@ -128,3 +128,28 @@ async def test_gemini_client_invalid_json():
     with pytest.raises(UpstreamErrorException) as exc:
         await gemini.generate_structured("Prompt")
     assert "could not be parsed as JSON object" in str(exc.value)
+
+
+@pytest.mark.asyncio
+async def test_gemini_client_fail_fast_on_503_across_models(monkeypatch):
+    monkeypatch.setattr(GeminiLLMClient, "_cached_working_model", None)
+    calls = []
+
+    async def no_sleep(_):
+        return None
+
+    monkeypatch.setattr("app.integrations.llm.gemini.asyncio.sleep", no_sleep)
+
+    def mock_handler(request: httpx.Request):
+        calls.append(str(request.url))
+        return httpx.Response(503, json={"error": {"message": "Service unavailable"}})
+
+    mock_client = httpx.AsyncClient(transport=httpx.MockTransport(mock_handler))
+    gemini = GeminiLLMClient(api_key="fake_gemini_key", client=mock_client)
+
+    assert gemini.timeout <= 15.0
+    with pytest.raises(UpstreamErrorException):
+        await gemini.generate_structured("Prompt")
+
+    # At most 2 attempts per model (1 initial + 1 retry) across DEFAULT_MODELS
+    assert len(calls) == len(GeminiLLMClient.DEFAULT_MODELS) * 2

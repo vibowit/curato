@@ -63,3 +63,17 @@ def test_alembic_uses_settings_database_url(monkeypatch):
         tables = set(inspector.get_table_names())
         assert "sync_state" in tables
         assert "media_items" in tables
+
+
+def test_alembic_models_in_sync_with_migrations():
+    """Verifies SQLAlchemy models match Alembic migrations (equivalent to `alembic check`)."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        db_path = os.path.join(tmpdir, "check_sync.db")
+        db_url = f"sqlite:///{db_path}"
+
+        alembic_cfg = Config("alembic.ini")
+        alembic_cfg.set_main_option("sqlalchemy.url", db_url)
+
+        command.upgrade(alembic_cfg, "head")
+        # Raises CommandError if any model changes are missing from migrations
+        command.check(alembic_cfg)
