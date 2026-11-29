@@ -6,7 +6,7 @@ import urllib.parse
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
-from sqlalchemy import desc, select
+from sqlalchemy import and_, desc, or_, select
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
@@ -74,6 +74,7 @@ class AntiRecommendationFilter:
         db: Session,
         exclude_animation: bool = False,
         recent_days: int = 28,
+        pending_days: int = 10,
     ) -> "AntiRecommendationFilter":
         """Loads all exclusion criteria directly from the SQLite database."""
         # 1. Watched and Plan to Watch items
@@ -107,12 +108,25 @@ class AntiRecommendationFilter:
         rejected_tmdb_ids: Set[int] = {r[0] for r in rejected_rows if r[0]}
         rejected_titles: Set[str] = {normalize_title(r[1]) for r in rejected_rows if r[1]}
 
-        # 3. Recently recommended titles (to prevent repeating weekly)
-        cutoff_date = datetime.now(timezone.utc) - timedelta(days=recent_days)
+        # 3. Recently recommended titles (shorter window for pending without decision)
+        now_utc = datetime.now(timezone.utc)
+        cutoff_date = now_utc - timedelta(days=recent_days)
+        pending_cutoff = now_utc - timedelta(days=pending_days)
         stmt_recent = (
             select(MediaItem.tmdb_id)
             .join(Recommendation, MediaItem.id == Recommendation.media_item_id)
-            .where(Recommendation.created_at >= cutoff_date)
+            .where(
+                or_(
+                    and_(
+                        Recommendation.status == "pending",
+                        Recommendation.created_at >= pending_cutoff,
+                    ),
+                    and_(
+                        Recommendation.status != "pending",
+                        Recommendation.created_at >= cutoff_date,
+                    ),
+                )
+            )
         )
         recent_rows = db.execute(stmt_recent).scalars().all()
         recent_recommended_tmdb_ids: Set[int] = {tmdb_id for tmdb_id in recent_rows if tmdb_id}
@@ -125,6 +139,11 @@ class AntiRecommendationFilter:
             recent_recommended_tmdb_ids=recent_recommended_tmdb_ids,
             exclude_animation=exclude_animation,
         )
+
+    @property
+    def excluded_tmdb_ids(self) -> Set[int]:
+        """Returns union of all excluded TMDB IDs for pre-filtering during discovery."""
+        return self.known_tmdb_ids | self.rejected_tmdb_ids | self.recent_recommended_tmdb_ids
 
     def is_excluded(self, candidate: CandidateItem) -> Tuple[bool, Optional[str]]:
         """Checks if a candidate is excluded. Returns (is_excluded, reason)."""
@@ -526,17 +545,27 @@ class DiversificationService:
         limit: int,
         max_per_director: int = 2,
         include_wildcards: bool = True,
+        min_profile_score: float = 55.0,
+        min_wildcard_score: float = 50.0,
     ) -> List[Tuple[CandidateItem, LLMRecommendationEvaluation]]:
         if limit <= 0:
             return []
 
         profile_items = sorted(
-            [item for item in candidates_with_evals if not item[0].is_wildcard],
+            [
+                item
+                for item in candidates_with_evals
+                if not item[0].is_wildcard and item[1].match_score >= min_profile_score
+            ],
             key=lambda item: item[1].match_score,
             reverse=True,
         )
         wildcard_items = sorted(
-            [item for item in candidates_with_evals if item[0].is_wildcard],
+            [
+                item
+                for item in candidates_with_evals
+                if item[0].is_wildcard and item[1].match_score >= min_wildcard_score
+            ],
             key=lambda item: item[1].match_score,
             reverse=True,
         )
@@ -795,13 +824,19 @@ class RecommendationService:
         target_lang = req.language or settings.DEFAULT_LANGUAGE
 
         try:
-            # Step 1: Load profile & favorites, mark running (short session)
+            # Step 1: Load profile, favorites & exclusions, mark running (short session)
             with session_factory() as db:
                 run = self.get_run(db, run_id)
                 profile_model, profile_content = self.get_active_profile(
                     db, force_version=req.force_profile_version
                 )
                 profile_version = profile_model.version
+                exclude_anim = any("anim" in g.lower() for g in req.exclude_genres) or any(
+                    "anim" in a.lower() for a in profile_content.anti_preferences
+                )
+                anti_filter = AntiRecommendationFilter.load_from_db(
+                    db=db, exclude_animation=exclude_anim
+                )
                 favorites = await self.discovery.get_favorites_from_db(db, limit=10)
                 for fav in favorites:
                     if fav in db:
@@ -812,10 +847,6 @@ class RecommendationService:
                 run.progress_message = "1/3"
                 db.commit()
 
-            exclude_anim = any("anim" in g.lower() for g in req.exclude_genres) or any(
-                "anim" in a.lower() for a in profile_content.anti_preferences
-            )
-
             # External TMDB discovery (no DB session open)
             candidates = await self.discovery.discover_candidates(
                 db=None,
@@ -823,6 +854,7 @@ class RecommendationService:
                 exclude_genres=req.exclude_genres,
                 language=target_lang,
                 favorites=favorites,
+                excluded_tmdb_ids=anti_filter.excluded_tmdb_ids,
             )
             if not candidates:
                 raise UpstreamErrorException(
@@ -832,11 +864,8 @@ class RecommendationService:
                     )
                 )
 
-            # Step 2: Load anti-recommendation exclusions & update progress (short session)
+            # Step 2: Update progress (short session)
             with session_factory() as db:
-                anti_filter = AntiRecommendationFilter.load_from_db(
-                    db=db, exclude_animation=exclude_anim
-                )
                 run = self.get_run(db, run_id)
                 run.progress_step = 2
                 run.progress_message = "2/3"
@@ -850,6 +879,11 @@ class RecommendationService:
                 movie_limit=25,
                 show_limit=15,
             )
+
+            if target_lang != "en" and hasattr(self.discovery, "hydrate_missing_overviews"):
+                await self.discovery.hydrate_missing_overviews(
+                    top_movies + top_shows, fallback_language="en-US"
+                )
 
             # External batched LLM evaluation (no DB session open)
             (
@@ -948,11 +982,15 @@ class RecommendationService:
             )
             target_lang = req.language or settings.DEFAULT_LANGUAGE
 
+            anti_filter = AntiRecommendationFilter.load_from_db(
+                db=db, exclude_animation=exclude_anim
+            )
             candidates = await self.discovery.discover_candidates(
                 db=db,
                 profile=profile_content,
                 exclude_genres=req.exclude_genres,
                 language=target_lang,
+                excluded_tmdb_ids=anti_filter.excluded_tmdb_ids,
             )
             if not candidates:
                 raise UpstreamErrorException(
@@ -962,9 +1000,6 @@ class RecommendationService:
                     )
                 )
 
-            anti_filter = AntiRecommendationFilter.load_from_db(
-                db=db, exclude_animation=exclude_anim
-            )
             filtered_candidates = anti_filter.filter(candidates)
 
             ranker = RuleBasedRanker()
@@ -974,6 +1009,11 @@ class RecommendationService:
                 movie_limit=25,
                 show_limit=15,
             )
+
+            if target_lang != "en" and hasattr(self.discovery, "hydrate_missing_overviews"):
+                await self.discovery.hydrate_missing_overviews(
+                    top_movies + top_shows, fallback_language="en-US"
+                )
 
             run.progress_step = 2
             run.progress_message = "2/3"

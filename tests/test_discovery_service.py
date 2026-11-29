@@ -259,3 +259,118 @@ async def test_discover_candidates_exploration_sets_wildcard(test_db: Session):
     assert len(exploration) >= 2
     assert all(c.is_wildcard is True for c in exploration)
 
+
+
+@pytest.mark.asyncio
+async def test_discover_candidates_paginates_when_excluded_ids_exhaust_page_1(test_db: Session):
+    from app.schemas.taste import WeightedFeature
+
+    requested_pages: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        page = request.url.params.get("page", "1")
+        if "/discover/movie" in path and request.url.params.get("with_genres"):
+            requested_pages.append(page)
+            if page == "1":
+                return httpx.Response(
+                    200,
+                    json={
+                        "results": [
+                            {
+                                "id": 1001,
+                                "title": "Already Watched Movie",
+                                "genre_ids": [18],
+                                "release_date": "2020-01-01",
+                                "vote_average": 8.0,
+                                "vote_count": 500,
+                            }
+                        ]
+                    },
+                )
+            if page == "2":
+                return httpx.Response(
+                    200,
+                    json={
+                        "results": [
+                            {
+                                "id": 1002,
+                                "title": "Fresh Page 2 Movie",
+                                "genre_ids": [18],
+                                "release_date": "2021-01-01",
+                                "vote_average": 8.2,
+                                "vote_count": 600,
+                            }
+                        ]
+                    },
+                )
+        return httpx.Response(200, json={"results": []})
+
+    transport = httpx.MockTransport(handler)
+    client = TMDBClient(api_key="test_key", transport=transport)
+    service = DiscoveryService(tmdb_client=client)
+
+    profile = TasteProfileContent(
+        summary="Drama lover",
+        genres=[WeightedFeature(name="Drama", weight=0.9, confidence=0.9)],
+        themes=[],
+        directors_or_creators=[],
+        anti_preferences=[],
+        temporary_interests=[],
+        metadata={},
+    )
+
+    candidates = await service.discover_candidates(
+        test_db,
+        profile=profile,
+        target_movies_pool=1,
+        excluded_tmdb_ids={1001},
+        max_pages=2,
+    )
+    assert "1" in requested_pages
+    assert "2" in requested_pages
+    titles = {c.title for c in candidates}
+    assert "Fresh Page 2 Movie" in titles
+
+
+@pytest.mark.asyncio
+async def test_hydrate_missing_overviews_fetches_en_us_fallback():
+    from app.schemas.recommendation import CandidateItem
+
+    requested_langs: list[tuple[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        lang = request.url.params.get("language", "")
+        requested_langs.append((request.url.path, lang))
+        if "/movie/501" in request.url.path:
+            return httpx.Response(
+                200,
+                json={"id": 501, "overview": "A gripping English description of the movie."},
+            )
+        return httpx.Response(200, json={})
+
+    transport = httpx.MockTransport(handler)
+    client = TMDBClient(api_key="test_key", transport=transport)
+    service = DiscoveryService(tmdb_client=client)
+
+    cands = [
+        CandidateItem(
+            tmdb_id=501,
+            media_type="movie",
+            title="Missing Overview",
+            overview="",
+            source_strategy="profile_genres",
+        ),
+        CandidateItem(
+            tmdb_id=502,
+            media_type="movie",
+            title="Has Overview",
+            overview="Ten film ma już pełny, wystarczająco długi opis po polsku.",
+            source_strategy="profile_genres",
+        ),
+    ]
+
+    await service.hydrate_missing_overviews(cands, fallback_language="en-US")
+    assert cands[0].overview == "A gripping English description of the movie."
+    assert cands[1].overview == "Ten film ma już pełny, wystarczająco długi opis po polsku."
+    assert requested_langs == [("/3/movie/501", "en-US")]

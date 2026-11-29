@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import random
 from typing import Any, Dict, List, Optional, Set
 
 from sqlalchemy import desc, select
@@ -132,6 +133,7 @@ class DiscoveryService:
         def query_type(m_type: str, sub_limit: int) -> List[MediaItem]:
             if sub_limit <= 0:
                 return []
+            pool_limit = max(25, sub_limit * 3)
             stmt = (
                 select(MediaItem)
                 .join(WatchHistory, MediaItem.id == WatchHistory.media_item_id)
@@ -141,9 +143,12 @@ class DiscoveryService:
                     (WatchHistory.user_rating >= 7.5) | (WatchHistory.status == "completed"),
                 )
                 .order_by(desc(WatchHistory.user_rating), desc(WatchHistory.watched_at))
-                .limit(sub_limit)
+                .limit(pool_limit)
             )
-            return list(db.execute(stmt).scalars().all())
+            pool = list(db.execute(stmt).scalars().all())
+            if len(pool) <= sub_limit:
+                return pool
+            return random.sample(pool, sub_limit)
 
         fav_movies = query_type("movie", movie_limit)
         fav_shows = query_type("show", show_limit)
@@ -165,13 +170,19 @@ class DiscoveryService:
         db: Optional[Session],
         profile: TasteProfileContent,
         exclude_genres: Optional[List[str]] = None,
-        target_movies_pool: int = 60,
-        target_shows_pool: int = 35,
+        target_movies_pool: int = 30,
+        target_shows_pool: int = 20,
         language: Optional[str] = None,
         favorites: Optional[List[MediaItem]] = None,
+        excluded_tmdb_ids: Optional[Set[int]] = None,
+        max_pages: int = 5,
     ) -> List[CandidateItem]:
-        """Harvests candidates across 4 distinct strategies concurrently."""
+        """Harvests candidates across 4 distinct strategies concurrently, paginating genres
+
+        and rotating exploration pages when excluded_tmdb_ids leaves too few clean candidates.
+        """
         candidates_map: Dict[tuple[str, int], CandidateItem] = {}
+        excluded = excluded_tmdb_ids or set()
         sem = asyncio.Semaphore(5)
 
         if language:
@@ -234,7 +245,9 @@ class DiscoveryService:
         sorted_genres = sorted(profile.genres, key=lambda g: g.weight * g.confidence, reverse=True)
         top_genres = sorted_genres[:3]
 
-        async def fetch_genre_movies(g_name: str, g_id: str) -> List[Optional[CandidateItem]]:
+        async def fetch_genre_movies(
+            g_name: str, g_id: str, page: int = 1
+        ) -> List[Optional[CandidateItem]]:
             async with sem:
                 try:
                     res_m = await self.tmdb.discover_movies(
@@ -242,6 +255,7 @@ class DiscoveryService:
                         without_genres=movie_without_ids or None,
                         vote_count_gte=100,
                         vote_average_gte=7.0,
+                        page=page,
                     )
                     return [
                         self._normalize_movie(item, strategy="profile_genres")
@@ -250,10 +264,14 @@ class DiscoveryService:
                 except TMDBAuthError:
                     raise
                 except Exception as e:
-                    logger.debug("Error discovering movies for genre %s: %s", g_name, e)
+                    logger.debug(
+                        "Error discovering movies for genre %s (page %d): %s", g_name, page, e
+                    )
             return []
 
-        async def fetch_genre_shows(g_name: str, g_id: str) -> List[Optional[CandidateItem]]:
+        async def fetch_genre_shows(
+            g_name: str, g_id: str, page: int = 1
+        ) -> List[Optional[CandidateItem]]:
             async with sem:
                 try:
                     res_s = await self.tmdb.discover_shows(
@@ -261,6 +279,7 @@ class DiscoveryService:
                         without_genres=show_without_ids or None,
                         vote_count_gte=50,
                         vote_average_gte=7.0,
+                        page=page,
                     )
                     return [
                         self._normalize_show(item, strategy="profile_genres")
@@ -269,20 +288,24 @@ class DiscoveryService:
                 except TMDBAuthError:
                     raise
                 except Exception as e:
-                    logger.debug("Error discovering shows for genre %s: %s", g_name, e)
+                    logger.debug(
+                        "Error discovering shows for genre %s (page %d): %s", g_name, page, e
+                    )
             return []
 
+        movie_genre_queries: List[tuple[str, str]] = []
+        show_genre_queries: List[tuple[str, str]] = []
         for genre in top_genres:
             movie_genre_ids = resolve_tmdb_genre_ids(genre.name, media_type="movie")
             if movie_genre_ids:
-                tasks.append(
-                    fetch_genre_movies(genre.name, "|".join(str(gid) for gid in movie_genre_ids))
-                )
+                g_id = "|".join(str(gid) for gid in movie_genre_ids)
+                movie_genre_queries.append((genre.name, g_id))
+                tasks.append(fetch_genre_movies(genre.name, g_id, page=1))
             show_genre_ids = resolve_tmdb_genre_ids(genre.name, media_type="show")
             if show_genre_ids:
-                tasks.append(
-                    fetch_genre_shows(genre.name, "|".join(str(gid) for gid in show_genre_ids))
-                )
+                g_id = "|".join(str(gid) for gid in show_genre_ids)
+                show_genre_queries.append((genre.name, g_id))
+                tasks.append(fetch_genre_shows(genre.name, g_id, page=1))
 
         # 4. Strategy C: Favorite directors and creators (15%)
         async def fetch_creator_candidates(creator: str) -> List[Optional[CandidateItem]]:
@@ -357,53 +380,146 @@ class DiscoveryService:
         for creator in profile.directors_or_creators[:4]:
             tasks.append(fetch_creator_candidates(creator))
 
-        # 5. Strategy D: Exploration (10%) - high quality items
+        # 5. Strategy D: Exploration (10%) - high quality items with page rotation
+        def _rotated_pages() -> List[int]:
+            total_pages = max(1, max_pages)
+            start_page = random.randint(1, total_pages)
+            return [((start_page - 1 + offset) % total_pages) + 1 for offset in range(total_pages)]
+
         async def fetch_exploration_movies() -> List[Optional[CandidateItem]]:
+            pages_to_try = _rotated_pages()
+            collected: List[Optional[CandidateItem]] = []
             async with sem:
-                try:
-                    exp_m = await self.tmdb.discover_movies(
-                        without_genres=movie_without_ids or None,
-                        sort_by="vote_average.desc",
-                        vote_count_gte=250,
-                        vote_average_gte=7.8,
-                    )
-                    return [
-                        self._normalize_movie(item, strategy="exploration", is_wildcard=True)
-                        for item in exp_m.get("results", [])[:10]
-                    ]
-                except TMDBAuthError:
-                    raise
-                except Exception as e:
-                    logger.debug("Error during exploration movies discovery: %s", e)
-            return []
+                for page in pages_to_try:
+                    try:
+                        exp_m = await self.tmdb.discover_movies(
+                            without_genres=movie_without_ids or None,
+                            sort_by="vote_average.desc",
+                            vote_count_gte=250,
+                            vote_average_gte=7.8,
+                            page=page,
+                        )
+                        items = [
+                            self._normalize_movie(item, strategy="exploration", is_wildcard=True)
+                            for item in exp_m.get("results", [])[:10]
+                        ]
+                        collected.extend(items)
+                        if any(c and c.tmdb_id not in excluded for c in items) or not items:
+                            break
+                    except TMDBAuthError:
+                        raise
+                    except Exception as e:
+                        logger.debug("Error during exploration movies discovery: %s", e)
+                        break
+            return collected
 
         async def fetch_exploration_shows() -> List[Optional[CandidateItem]]:
+            pages_to_try = _rotated_pages()
+            collected: List[Optional[CandidateItem]] = []
             async with sem:
-                try:
-                    exp_s = await self.tmdb.discover_shows(
-                        without_genres=show_without_ids or None,
-                        sort_by="vote_average.desc",
-                        vote_count_gte=150,
-                        vote_average_gte=8.0,
-                    )
-                    return [
-                        self._normalize_show(item, strategy="exploration", is_wildcard=True)
-                        for item in exp_s.get("results", [])[:8]
-                    ]
-                except TMDBAuthError:
-                    raise
-                except Exception as e:
-                    logger.debug("Error during exploration shows discovery: %s", e)
-            return []
+                for page in pages_to_try:
+                    try:
+                        exp_s = await self.tmdb.discover_shows(
+                            without_genres=show_without_ids or None,
+                            sort_by="vote_average.desc",
+                            vote_count_gte=150,
+                            vote_average_gte=8.0,
+                            page=page,
+                        )
+                        items = [
+                            self._normalize_show(item, strategy="exploration", is_wildcard=True)
+                            for item in exp_s.get("results", [])[:8]
+                        ]
+                        collected.extend(items)
+                        if any(c and c.tmdb_id not in excluded for c in items) or not items:
+                            break
+                    except TMDBAuthError:
+                        raise
+                    except Exception as e:
+                        logger.debug("Error during exploration shows discovery: %s", e)
+                        break
+            return collected
 
         tasks.append(fetch_exploration_movies())
         tasks.append(fetch_exploration_shows())
 
-        # Execute all discovery tasks concurrently
+        # Execute initial discovery tasks concurrently
         results = await asyncio.gather(*tasks)
         for batch in results:
             for cand in batch:
                 if cand and (cand.media_type, cand.tmdb_id) not in candidates_map:
                     candidates_map[(cand.media_type, cand.tmdb_id)] = cand
 
+        # Paginate genre discovery if excluded_tmdb_ids leaves too few clean candidates
+        def _count_clean(m_type: str) -> int:
+            return sum(
+                1
+                for (ct, tid) in candidates_map
+                if ct == m_type and tid not in excluded
+            )
+
+        for page in range(2, max_pages + 1):
+            need_movies = _count_clean("movie") < target_movies_pool and bool(movie_genre_queries)
+            need_shows = _count_clean("show") < target_shows_pool and bool(show_genre_queries)
+            if not need_movies and not need_shows:
+                break
+
+            page_tasks = []
+            if need_movies:
+                for g_name, g_id in movie_genre_queries:
+                    page_tasks.append(fetch_genre_movies(g_name, g_id, page=page))
+            if need_shows:
+                for g_name, g_id in show_genre_queries:
+                    page_tasks.append(fetch_genre_shows(g_name, g_id, page=page))
+
+            page_results = await asyncio.gather(*page_tasks)
+            added_any = False
+            for batch in page_results:
+                for cand in batch:
+                    if cand and (cand.media_type, cand.tmdb_id) not in candidates_map:
+                        candidates_map[(cand.media_type, cand.tmdb_id)] = cand
+                        added_any = True
+            if not added_any:
+                break
+
         return list(candidates_map.values())
+
+    async def hydrate_missing_overviews(
+        self,
+        candidates: List[CandidateItem],
+        fallback_language: str = "en-US",
+        min_length: int = 20,
+    ) -> None:
+        """Backfills missing or very short overviews using fallback_language (e.g. en-US)."""
+        targets = [c for c in candidates if len((c.overview or "").strip()) < min_length]
+        if not targets:
+            return
+
+        sem = asyncio.Semaphore(5)
+
+        async def _hydrate_one(cand: CandidateItem) -> None:
+            async with sem:
+                try:
+                    if cand.media_type == "movie":
+                        details = await self.tmdb.get_movie_details(
+                            cand.tmdb_id, append_to_response="", language=fallback_language
+                        )
+                    else:
+                        details = await self.tmdb.get_show_details(
+                            cand.tmdb_id, append_to_response="", language=fallback_language
+                        )
+                    en_overview = (details.get("overview") or "").strip()
+                    if len(en_overview) > len((cand.overview or "").strip()):
+                        cand.overview = en_overview
+                except TMDBAuthError:
+                    raise
+                except Exception as e:
+                    logger.debug(
+                        "Failed hydrating %s overview for %s (%d): %s",
+                        fallback_language,
+                        cand.title,
+                        cand.tmdb_id,
+                        e,
+                    )
+
+        await asyncio.gather(*[_hydrate_one(c) for c in targets])

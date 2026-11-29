@@ -451,20 +451,28 @@ class TMDBClient:
         return await self._request("GET", f"/person/{person_id}/tv_credits")
 
     async def get_movie_details(
-        self, movie_id: int, append_to_response: str = "external_ids,credits"
+        self,
+        movie_id: int,
+        append_to_response: str = "external_ids,credits",
+        language: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Gets full movie details including external IDs (IMDB) and cast/crew."""
-        return await self._request(
-            "GET", f"/movie/{movie_id}", params={"append_to_response": append_to_response}
-        )
+        params: Dict[str, Any] = {"append_to_response": append_to_response}
+        if language:
+            params["language"] = language
+        return await self._request("GET", f"/movie/{movie_id}", params=params)
 
     async def get_show_details(
-        self, show_id: int, append_to_response: str = "external_ids,credits"
+        self,
+        show_id: int,
+        append_to_response: str = "external_ids,credits",
+        language: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Gets full TV show details including external IDs and creators."""
-        return await self._request(
-            "GET", f"/tv/{show_id}", params={"append_to_response": append_to_response}
-        )
+        params: Dict[str, Any] = {"append_to_response": append_to_response}
+        if language:
+            params["language"] = language
+        return await self._request("GET", f"/tv/{show_id}", params=params)
 
     async def get_movie_videos(self, movie_id: int) -> Dict[str, Any]:
         """Gets video clips and trailers for a movie."""

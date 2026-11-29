@@ -1110,3 +1110,121 @@ async def test_execute_recommendation_run_detaches_orm_favorites_safely(tmp_path
     assert completed_run.status == "completed"
     assert observed_favorites == [(949, "movie", "Heat")]
 
+
+
+def test_diversify_enforces_min_score_thresholds():
+    from app.schemas.recommendation import LLMRecommendationEvaluation
+
+    items = [
+        (
+            CandidateItem(
+                tmdb_id=1,
+                media_type="movie",
+                title="Strong Match",
+                source_strategy="profile_genres",
+            ),
+            LLMRecommendationEvaluation(
+                candidate_index=0, match_score=82.0, confidence=0.9, reason="Great fit"
+            ),
+        ),
+        (
+            CandidateItem(
+                tmdb_id=2,
+                media_type="movie",
+                title="Weak Filler",
+                source_strategy="profile_genres",
+            ),
+            LLMRecommendationEvaluation(
+                candidate_index=1, match_score=35.0, confidence=0.7, reason="Weak fit"
+            ),
+        ),
+        (
+            CandidateItem(
+                tmdb_id=3,
+                media_type="movie",
+                title="Weak Wildcard",
+                source_strategy="exploration",
+                is_wildcard=True,
+            ),
+            LLMRecommendationEvaluation(
+                candidate_index=2, match_score=42.0, confidence=0.7, reason="Weak wildcard"
+            ),
+        ),
+    ]
+
+    selected = DiversificationService.diversify(
+        items,
+        limit=5,
+        include_wildcards=True,
+        min_profile_score=55.0,
+        min_wildcard_score=50.0,
+    )
+    assert len(selected) == 1
+    assert selected[0][0].title == "Strong Match"
+
+
+def test_anti_recommendation_filter_pending_vs_accepted_window(test_db: Session):
+    from datetime import datetime, timedelta, timezone
+
+    from app.models.recommendation import Recommendation, RecommendationRun
+
+    now = datetime.now(timezone.utc)
+    run = RecommendationRun(
+        profile_version="v1.0",
+        model_provider="gemini",
+        model_name="gemini-3.1-flash-lite",
+        status="completed",
+    )
+    test_db.add(run)
+    test_db.flush()
+
+    m_old_pending = MediaItem(simkl_id=9001, tmdb_id=9001, media_type="movie", title="Old Pending")
+    m_recent_pending = MediaItem(
+        simkl_id=9002, tmdb_id=9002, media_type="movie", title="Recent Pending"
+    )
+    m_old_accepted = MediaItem(
+        simkl_id=9003, tmdb_id=9003, media_type="movie", title="Old Accepted"
+    )
+    test_db.add_all([m_old_pending, m_recent_pending, m_old_accepted])
+    test_db.flush()
+
+    test_db.add_all(
+        [
+            Recommendation(
+                run_id=run.id,
+                media_item_id=m_old_pending.id,
+                match_score=80.0,
+                confidence=0.8,
+                reason="Test",
+                status="pending",
+                created_at=now - timedelta(days=15),
+            ),
+            Recommendation(
+                run_id=run.id,
+                media_item_id=m_recent_pending.id,
+                match_score=80.0,
+                confidence=0.8,
+                reason="Test",
+                status="pending",
+                created_at=now - timedelta(days=5),
+            ),
+            Recommendation(
+                run_id=run.id,
+                media_item_id=m_old_accepted.id,
+                match_score=85.0,
+                confidence=0.9,
+                reason="Test",
+                status="accepted",
+                created_at=now - timedelta(days=15),
+            ),
+        ]
+    )
+    test_db.commit()
+
+    anti_filter = AntiRecommendationFilter.load_from_db(
+        test_db, recent_days=28, pending_days=10
+    )
+    # 15-day-old pending should be allowed again; 5-day-old pending & 15-day-old accepted excluded
+    assert 9001 not in anti_filter.excluded_tmdb_ids
+    assert 9002 in anti_filter.excluded_tmdb_ids
+    assert 9003 in anti_filter.excluded_tmdb_ids
