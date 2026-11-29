@@ -803,6 +803,9 @@ class RecommendationService:
                 )
                 profile_version = profile_model.version
                 favorites = await self.discovery.get_favorites_from_db(db, limit=10)
+                for fav in favorites:
+                    if fav in db:
+                        db.expunge(fav)
                 run.status = "running"
                 run.progress_step = 1
                 run.progress_total = 3

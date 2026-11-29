@@ -1018,3 +1018,95 @@ async def test_init_and_execute_recommendation_run_short_sessions(tmp_path):
     assert completed_run.progress_step == 3
     assert completed_run.progress_total == 3
 
+
+@pytest.mark.asyncio
+async def test_execute_recommendation_run_detaches_orm_favorites_safely(tmp_path):
+    """Regression test: ORM MediaItem favorites must stay readable after short session closes."""
+    from app.models.history import WatchHistory
+    from app.models.media import MediaItem
+
+    db_path = tmp_path / "bg_favs.db"
+    engine = create_engine(f"sqlite:///{db_path}")
+    Base.metadata.create_all(engine)
+    session_factory = sessionmaker(bind=engine)
+
+    with session_factory() as db:
+        db.add(
+            TasteProfile(
+                version="v1_favs",
+                profile_json=json.dumps(
+                    {
+                        "summary": "Crime fan",
+                        "genres": [{"name": "Crime", "weight": 0.9, "confidence": 0.9}],
+                        "themes": [],
+                        "directors_or_creators": [],
+                        "anti_preferences": [],
+                        "temporary_interests": [],
+                    }
+                ),
+                active=True,
+            )
+        )
+        fav_movie = MediaItem(
+            media_type="movie",
+            title="Heat",
+            tmdb_id=949,
+            year=1995,
+        )
+        db.add(fav_movie)
+        db.flush()
+        db.add(
+            WatchHistory(
+                media_item_id=fav_movie.id,
+                status="completed",
+                user_rating=9.0,
+            )
+        )
+        db.commit()
+
+    observed_favorites = []
+
+    class RealFavsDiscovery(DiscoveryService):
+        def __init__(self):
+            pass
+
+        async def discover_candidates(self, *args, favorites=None, **kwargs):
+            for fav in favorites or []:
+                observed_favorites.append((fav.tmdb_id, fav.media_type, fav.title))
+            return [
+                CandidateItem(
+                    tmdb_id=333,
+                    media_type="movie",
+                    title="BG Movie",
+                    genres=["Crime"],
+                    vote_average=8.2,
+                    source_strategy="profile_genres",
+                ),
+                CandidateItem(
+                    tmdb_id=444,
+                    media_type="show",
+                    title="BG Show",
+                    genres=["Crime"],
+                    vote_average=8.5,
+                    source_strategy="profile_genres",
+                ),
+            ]
+
+    service = RecommendationService(
+        discovery_service=RealFavsDiscovery(),
+        llm_provider=MockLLM(),
+    )
+    req = RecommendationRunCreateRequest(movie_limit=1, show_limit=1)
+
+    with session_factory() as db:
+        pending_run = service.init_recommendation_run(db, req)
+        run_id = pending_run.id
+
+    completed_run = await service.execute_recommendation_run(
+        run_id=run_id,
+        request=req,
+        session_factory=session_factory,
+    )
+    assert completed_run.status == "completed"
+    assert observed_favorites == [(949, "movie", "Heat")]
+
