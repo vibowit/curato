@@ -81,7 +81,13 @@
     "history_empty": "Brak zapisanych decyzji w historii.",
     "badge_low_metadata": "Mało danych",
     "tooltip_low_metadata": "Ograniczone metadane w bazie dla tego tytułu",
-    "error_timeout": "Przekroczono limit czasu żądania (timeout). Spróbuj ponownie za chwilę."
+    "error_timeout": "Przekroczono limit czasu żądania (timeout). Spróbuj ponownie za chwilę.",
+    "fallback_banner_text": "Tryb awaryjny – rekomendacje wygenerowane na podstawie rankera lokalnego",
+    "progress_generating_title": "Generowanie nowej edycji rekomendacji...",
+    "progress_step_1": "1/3 Pobieranie kandydatów...",
+    "progress_step_2": "2/3 Analiza AI...",
+    "progress_step_3": "3/3 Zróżnicowanie listy...",
+    "progress_failed": "Generowanie nie powiodło się. Spróbuj ponownie."
   },
   "prompts": {
     "taste_profile": {

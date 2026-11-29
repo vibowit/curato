@@ -120,6 +120,16 @@
         <p id="summary-text" class="summary-text" data-i18n="run_summary_empty">Wybierz lub wygeneruj edycję rekomendacji.</p>
       </div>
 
+      <!-- Fallback Mode Banner (Etap 12.1) -->
+      <div id="fallback-banner" class="fallback-banner hidden" role="status" aria-live="polite">
+        <div class="fallback-banner-icon" aria-hidden="true">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon>
+          </svg>
+        </div>
+        <span id="fallback-banner-text" class="fallback-banner-text" data-i18n="fallback_banner_text">Tryb awaryjny – rekomendacje wygenerowane na podstawie rankera lokalnego</span>
+      </div>
+
       <!-- Segmented Filters -->
       <div class="filters-bar">
         <div class="segmented-group" role="group" aria-label="Typ mediów">
@@ -155,6 +165,38 @@
           </button>
         </div>
       </div>
+    </section>
+
+    <!-- Async Generation Progress Stepper (Etap 12.4) -->
+    <section id="generation-progress" class="generation-progress hidden" aria-live="polite">
+      <div class="generation-progress-header">
+        <div class="generation-progress-title-wrap">
+          <span class="generation-progress-spinner" aria-hidden="true"></span>
+          <h2 id="generation-progress-title" class="generation-progress-title" data-i18n="progress_generating_title">Generowanie nowej edycji rekomendacji...</h2>
+        </div>
+        <span id="generation-progress-percent" class="generation-progress-percent">0%</span>
+      </div>
+
+      <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+        <div id="generation-progress-bar" class="progress-fill" style="width: 0%"></div>
+      </div>
+
+      <ol class="progress-steps">
+        <li class="progress-step" data-step="1">
+          <span class="progress-step-indicator" aria-hidden="true">1</span>
+          <span class="progress-step-label" data-i18n="progress_step_1">1/3 Pobieranie kandydatów...</span>
+        </li>
+        <li class="progress-step" data-step="2">
+          <span class="progress-step-indicator" aria-hidden="true">2</span>
+          <span class="progress-step-label" data-i18n="progress_step_2">2/3 Analiza AI...</span>
+        </li>
+        <li class="progress-step" data-step="3">
+          <span class="progress-step-indicator" aria-hidden="true">3</span>
+          <span class="progress-step-label" data-i18n="progress_step_3">3/3 Zróżnicowanie listy...</span>
+        </li>
+      </ol>
+
+      <p id="generation-progress-detail" class="generation-progress-detail hidden"></p>
     </section>
 
     <!-- Recommendations Grid -->

@@ -81,7 +81,13 @@
     "history_empty": "No recorded decisions in history.",
     "badge_low_metadata": "Limited data",
     "tooltip_low_metadata": "Limited metadata in database for this title",
-    "error_timeout": "Request timed out. Please try again in a moment."
+    "error_timeout": "Request timed out. Please try again in a moment.",
+    "fallback_banner_text": "Fallback mode – recommendations generated using the local ranker",
+    "progress_generating_title": "Generating new recommendation edition...",
+    "progress_step_1": "1/3 Fetching candidates...",
+    "progress_step_2": "2/3 AI analysis...",
+    "progress_step_3": "3/3 Diversifying list...",
+    "progress_failed": "Generation failed. Please try again."
   },
   "prompts": {
     "taste_profile": {
