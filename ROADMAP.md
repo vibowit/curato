@@ -154,9 +154,27 @@ Szczegółowy plan techniczny: patrz [docs/plans/plan-seriale-jakosc-rekomendacj
     - Refaktoryzacja `POST /api/recommendation-runs` na zadanie w tle (odpowiedź `202 Accepted`).
     - Pasek postępu i polling statusu w UI (np. *„1/3 Pobieranie kandydatów... 2/3 Analiza AI... 3/3 Zróżnicowanie listy...”*).
 
+## Etap 13 -- Kierunek A: Uniwersalny kurator AI (Rozszerzenie grona odbiorców)
+
+-   [x] **13.1. Uniwersalny `LLMProvider` (Ollama / OpenAI-compatible API)**:
+    - Szczegółowy plan techniczny: patrz [docs/plans/plan-etap-13-1-llm-provider.md](docs/plans/plan-etap-13-1-llm-provider.md).
+    - Obsługa lokalnych modeli (Ollama, LM Studio, vLLM) oraz API zgodnych z OpenAI (OpenAI, OpenRouter, Groq) przy użyciu wbudowanego `httpx`, z pełną kompatybilnością wsteczną dla `GEMINI_*`.
+-   [ ] **13.2. Tryb "Na dziś wieczór" — Ad-hoc Mood & Constraint Filters**:
+    - Opcjonalne parametry generowania pojedynczej edycji (`mood_prompt`, maksymalny czas trwania, zakres lat, typ mediów) w UI, API oraz MCP.
+-   [ ] **13.3. Import historii z Letterboxd (ZIP/CSV) i Trakt.tv**:
+    - Parser eksportu Letterboxd (`ratings.csv`, `watched.csv`, `watchlist.csv`) oraz adapter Trakt.tv rozwiązujące problem *cold-start* dla użytkowników spoza Simkl.
+
 ## Przyszłe rozszerzenia (Future Backlog)
 
--   Powiadomienia Pushover / Telegram o wygenerowaniu nowej edycji przez scheduler.
+### Kierunek B -- Homelab & *Arr Powerhouse (do rozważenia)
+-   Powiadomienia Pushover / Telegram / Discord o wygenerowaniu nowej edycji przez scheduler.
+-   Integracja odczytu obejrzanych tytułów z **Jellyfin / Plex**.
+-   Opcjonalny eksport zaakceptowanych pozycji do **Jellyseerr / Overseerr / Radarr / Sonarr**.
+-   Onboarding Wizard w UI (konfiguracja bez ręcznej edycji `.env`).
+
+### Kierunek C -- Social, Streaming & Zaawansowana analityka (do rozważenia)
+-   Tryb **"Wspólny wieczór"** (łączenie profili gustu 2 osób / domowników).
+-   Opcjonalny badge i filtr dostępności streamingowej (**TMDB Watch Providers**).
 -   Embeddingi i analiza wektorowa podobieństwa pozycji.
 -   Analiza zmian i ewolucji gustu użytkownika w czasie.
--   Dodatkowe źródła metadanych i alternatywni dostawcy LLM.
+-   Dodatkowe źródła metadanych.
