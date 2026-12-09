@@ -59,6 +59,14 @@
             <span data-i18n="btn_history">Historia</span>
           </button>
 
+          <button id="btn-ai-settings" class="btn btn-ghost" title="Ustawienia AI">
+            <svg class="icon-svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="3"></circle>
+              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+            </svg>
+            <span data-i18n="btn_ai_settings">Ustawienia AI</span>
+          </button>
+
           <div class="lang-picker">
             <svg class="lang-globe-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
               <circle cx="12" cy="12" r="10"></circle>
@@ -364,6 +372,67 @@
       <div class="modal-footer">
         <button type="button" class="btn btn-ghost" data-close-modal data-i18n="btn_close">Zamknij</button>
       </div>
+    </div>
+  </div>
+
+  <!-- Modal: Ustawienia AI -->
+  <div id="modal-ai-settings" class="modal-overlay hidden">
+    <div class="modal-dialog modal-new-run-dialog">
+      <div class="modal-header">
+        <h3 data-i18n="modal_ai_settings_title">Ustawienia AI</h3>
+        <button class="modal-close" data-close-modal aria-label="Zamknij">&times;</button>
+      </div>
+      <form id="form-ai-settings">
+        <div class="modal-body">
+          <div class="form-field">
+            <label for="ai-provider" class="form-label" data-i18n="ai_provider_label">Dostawca LLM</label>
+            <select id="ai-provider" class="select-input form-control">
+              <option value="gemini" data-i18n="ai_provider_gemini">Google Gemini (Chmura)</option>
+              <option value="openai_compat" data-i18n="ai_provider_openai_compat">OpenAI-compatible (Ollama / LM Studio / OpenAI / OpenRouter)</option>
+            </select>
+          </div>
+
+          <div id="ai-base-url-group" class="form-field hidden">
+            <label for="ai-base-url" class="form-label" data-i18n="ai_base_url_label">Adres Bazowy (Base URL)</label>
+            <input type="url" id="ai-base-url" class="form-input" placeholder="http://localhost:11434/v1" autocomplete="off">
+          </div>
+
+          <div class="form-field">
+            <div class="form-label-row">
+              <label for="ai-api-key" class="form-label" data-i18n="ai_api_key_label">Klucz API</label>
+              <span id="ai-api-key-status" class="form-hint"></span>
+            </div>
+            <input type="password" id="ai-api-key" class="form-input" placeholder="Pozostaw puste, aby zachować obecny" autocomplete="new-password">
+            <label class="checkbox-inline">
+              <input type="checkbox" id="ai-clear-api-key">
+              <span data-i18n="ai_clear_api_key">Wyczyść zapisany klucz API</span>
+            </label>
+          </div>
+
+          <div class="form-field">
+            <div class="form-label-row">
+              <label for="ai-model-input" class="form-label" data-i18n="ai_model_label">Model</label>
+              <button type="button" id="btn-fetch-models" class="btn btn-ghost btn-sm" data-i18n="ai_btn_fetch_models">Pobierz modele</button>
+            </div>
+            <select id="ai-model-select" class="select-input form-control hidden"></select>
+            <input type="text" id="ai-model-input" class="form-input" placeholder="gemini-3.1-flash-lite / llama3.1:8b" autocomplete="off">
+          </div>
+
+          <div class="form-field">
+            <label for="ai-timeout" class="form-label" data-i18n="ai_timeout_label">Limit czasu (sekundy)</label>
+            <input type="number" id="ai-timeout" class="form-input" min="1" max="600" step="1" placeholder="15 / 60">
+          </div>
+
+          <div id="ai-test-result" class="ai-test-result hidden"></div>
+        </div>
+        <div class="modal-footer modal-footer-between">
+          <button type="button" id="btn-test-ai" class="btn btn-ghost" data-i18n="ai_btn_test">Testuj połączenie</button>
+          <div class="modal-footer-actions">
+            <button type="button" class="btn btn-ghost" data-close-modal data-i18n="btn_cancel">Anuluj</button>
+            <button type="submit" id="btn-save-ai" class="btn btn-primary" data-i18n="btn_save">Zapisz</button>
+          </div>
+        </div>
+      </form>
     </div>
   </div>
 

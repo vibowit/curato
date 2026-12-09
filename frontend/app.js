@@ -42,8 +42,24 @@ document.addEventListener("DOMContentLoaded", () => {
   const btnSync = document.getElementById("btn-sync");
   const btnNewRun = document.getElementById("btn-new-run");
   const btnHistory = document.getElementById("btn-history");
+  const btnAiSettings = document.getElementById("btn-ai-settings");
   const modalNewRun = document.getElementById("modal-new-run");
   const modalHistory = document.getElementById("modal-history");
+  const modalAiSettings = document.getElementById("modal-ai-settings");
+  const formAiSettings = document.getElementById("form-ai-settings");
+  const aiProviderSelect = document.getElementById("ai-provider");
+  const aiBaseUrlGroup = document.getElementById("ai-base-url-group");
+  const aiBaseUrlInput = document.getElementById("ai-base-url");
+  const aiApiKeyInput = document.getElementById("ai-api-key");
+  const aiApiKeyStatus = document.getElementById("ai-api-key-status");
+  const aiClearApiKey = document.getElementById("ai-clear-api-key");
+  const aiModelSelect = document.getElementById("ai-model-select");
+  const aiModelInput = document.getElementById("ai-model-input");
+  const btnFetchModels = document.getElementById("btn-fetch-models");
+  const aiTimeoutInput = document.getElementById("ai-timeout");
+  const aiTestResult = document.getElementById("ai-test-result");
+  const btnTestAi = document.getElementById("btn-test-ai");
+  const btnSaveAi = document.getElementById("btn-save-ai");
   const formNewRun = document.getElementById("form-new-run");
   const historyTableContainer = document.getElementById("history-table-container");
   const toastContainer = document.getElementById("toast-container");
@@ -1081,12 +1097,193 @@ document.addEventListener("DOMContentLoaded", () => {
   // History Modal
   btnHistory.addEventListener("click", openHistoryModal);
 
+  // AI Settings Modal
+  function toggleAiProviderFields() {
+    if (!aiProviderSelect) return;
+    const isOpenAiCompat = aiProviderSelect.value === "openai_compat";
+    if (aiBaseUrlGroup) {
+      aiBaseUrlGroup.classList.toggle("hidden", !isOpenAiCompat);
+    }
+    if (aiTimeoutInput) {
+      aiTimeoutInput.placeholder = isOpenAiCompat ? "60" : "15";
+    }
+  }
+
+  function renderAiApiKeyStatus(data) {
+    if (!aiApiKeyStatus) return;
+    if (data && data.has_api_key) {
+      const sourceLabel =
+        data.api_key_source === "env"
+          ? t("ai_api_key_from_env", "Aktywny klucz z .env:")
+          : t("ai_api_key_from_db", "Zapisany w bazie:");
+      aiApiKeyStatus.textContent = `${sourceLabel} ${data.api_key_masked || "••••"}`;
+    } else {
+      aiApiKeyStatus.textContent = t("ai_api_key_not_set", "Nie ustawiono (opcjonalny dla Ollama)");
+    }
+  }
+
+  async function openAiSettingsModal() {
+    if (!modalAiSettings) return;
+    modalAiSettings.classList.remove("hidden");
+    if (headerUtils) headerUtils.classList.remove("open");
+    if (btnMobileMenu) btnMobileMenu.setAttribute("aria-expanded", "false");
+    if (aiTestResult) {
+      aiTestResult.classList.add("hidden");
+      aiTestResult.classList.remove("ok", "error");
+      aiTestResult.textContent = "";
+    }
+    if (aiModelSelect) {
+      aiModelSelect.classList.add("hidden");
+      aiModelSelect.innerHTML = "";
+    }
+    if (aiApiKeyInput) {
+      aiApiKeyInput.value = "";
+      aiApiKeyInput.placeholder = t("ai_api_key_placeholder", "Pozostaw puste, aby zachować obecny");
+    }
+    if (aiClearApiKey) aiClearApiKey.checked = false;
+
+    try {
+      const cfg = await api("/api/v1/settings/llm", { timeoutMs: 15000 });
+      if (aiProviderSelect) aiProviderSelect.value = cfg.provider || "gemini";
+      if (aiBaseUrlInput) aiBaseUrlInput.value = cfg.base_url || "";
+      if (aiModelInput) aiModelInput.value = cfg.model || "";
+      if (aiTimeoutInput) {
+        aiTimeoutInput.value = cfg.timeout_seconds !== null && cfg.timeout_seconds !== undefined
+          ? String(cfg.timeout_seconds)
+          : "";
+      }
+      renderAiApiKeyStatus(cfg);
+      toggleAiProviderFields();
+    } catch (err) {
+      showToast(`Error: ${err.message}`, "error");
+    }
+  }
+
+  if (btnAiSettings) btnAiSettings.addEventListener("click", openAiSettingsModal);
+  if (aiProviderSelect) aiProviderSelect.addEventListener("change", toggleAiProviderFields);
+
+  if (aiModelSelect) {
+    aiModelSelect.addEventListener("change", () => {
+      if (aiModelSelect.value && aiModelInput) {
+        aiModelInput.value = aiModelSelect.value;
+      }
+    });
+  }
+
+  if (btnFetchModels) {
+    btnFetchModels.addEventListener("click", async () => {
+      const origText = btnFetchModels.textContent;
+      btnFetchModels.disabled = true;
+      btnFetchModels.textContent = "...";
+      try {
+        const params = new URLSearchParams();
+        if (aiProviderSelect && aiProviderSelect.value) params.set("provider", aiProviderSelect.value);
+        if (aiBaseUrlInput && aiBaseUrlInput.value.trim()) params.set("base_url", aiBaseUrlInput.value.trim());
+        const res = await api(`/api/v1/settings/llm/models?${params.toString()}`, { timeoutMs: 15000 });
+        if (aiModelSelect) {
+          aiModelSelect.innerHTML = "";
+          const placeholderOpt = document.createElement("option");
+          placeholderOpt.value = "";
+          placeholderOpt.textContent = t("ai_model_select_placeholder", "Wybierz pobrany model...");
+          aiModelSelect.appendChild(placeholderOpt);
+          (res.models || []).forEach((modelId) => {
+            const opt = document.createElement("option");
+            opt.value = modelId;
+            opt.textContent = modelId;
+            if (aiModelInput && aiModelInput.value.trim() === modelId) opt.selected = true;
+            aiModelSelect.appendChild(opt);
+          });
+          aiModelSelect.classList.remove("hidden");
+        }
+        showToast(`${t("toast_ai_models_loaded", "Pobrano listę modeli")} (${(res.models || []).length})`, "success");
+      } catch (err) {
+        showToast(`Error: ${err.message}`, "error");
+      } finally {
+        btnFetchModels.disabled = false;
+        btnFetchModels.textContent = origText;
+      }
+    });
+  }
+
+  if (btnTestAi) {
+    btnTestAi.addEventListener("click", async () => {
+      const origText = btnTestAi.textContent;
+      btnTestAi.disabled = true;
+      btnTestAi.textContent = t("ai_test_running", "Testowanie...");
+      if (aiTestResult) {
+        aiTestResult.classList.add("hidden");
+        aiTestResult.classList.remove("ok", "error");
+      }
+      try {
+        const timeoutVal = aiTimeoutInput && aiTimeoutInput.value ? Number(aiTimeoutInput.value) : null;
+        const payload = {
+          provider: aiProviderSelect ? aiProviderSelect.value : "gemini",
+          base_url: aiBaseUrlInput && aiBaseUrlInput.value.trim() ? aiBaseUrlInput.value.trim() : null,
+          model: aiModelInput && aiModelInput.value.trim() ? aiModelInput.value.trim() : null,
+          timeout_seconds: timeoutVal,
+          api_key: aiApiKeyInput && aiApiKeyInput.value.trim() ? aiApiKeyInput.value.trim() : null,
+        };
+        const res = await api("/api/v1/settings/llm/test", {
+          method: "POST",
+          body: JSON.stringify(payload),
+          timeoutMs: Math.max((timeoutVal || 60) * 1000 + 5000, 20000),
+        });
+        if (aiTestResult) {
+          aiTestResult.classList.remove("hidden");
+          aiTestResult.classList.add(res.ok ? "ok" : "error");
+          const prefix = res.ok ? t("ai_test_ok", "Połączenie działa poprawnie") : t("ai_test_failed", "Błąd połączenia");
+          aiTestResult.textContent = `${prefix} — ${res.model} (${res.latency_ms} ms): ${res.message}`;
+        }
+      } catch (err) {
+        if (aiTestResult) {
+          aiTestResult.classList.remove("hidden");
+          aiTestResult.classList.add("error");
+          aiTestResult.textContent = `${t("ai_test_failed", "Błąd połączenia")}: ${err.message}`;
+        }
+      } finally {
+        btnTestAi.disabled = false;
+        btnTestAi.textContent = origText;
+      }
+    });
+  }
+
+  if (formAiSettings) {
+    formAiSettings.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      if (btnSaveAi) btnSaveAi.disabled = true;
+      try {
+        const timeoutVal = aiTimeoutInput && aiTimeoutInput.value ? Number(aiTimeoutInput.value) : null;
+        const payload = {
+          provider: aiProviderSelect ? aiProviderSelect.value : "gemini",
+          base_url: aiBaseUrlInput && aiBaseUrlInput.value.trim() ? aiBaseUrlInput.value.trim() : null,
+          model: aiModelInput && aiModelInput.value.trim() ? aiModelInput.value.trim() : null,
+          timeout_seconds: timeoutVal,
+          api_key: aiApiKeyInput && aiApiKeyInput.value.trim() ? aiApiKeyInput.value.trim() : null,
+          clear_api_key: aiClearApiKey ? aiClearApiKey.checked : false,
+        };
+        const saved = await api("/api/v1/settings/llm", {
+          method: "PUT",
+          body: JSON.stringify(payload),
+          timeoutMs: 15000,
+        });
+        renderAiApiKeyStatus(saved);
+        if (modalAiSettings) modalAiSettings.classList.add("hidden");
+        showToast(t("toast_ai_saved", "Zapisano ustawienia AI!"), "success");
+      } catch (err) {
+        showToast(`Error: ${err.message}`, "error");
+      } finally {
+        if (btnSaveAi) btnSaveAi.disabled = false;
+      }
+    });
+  }
+
   // Modal Closers
   document.querySelectorAll("[data-close-modal]").forEach((btn) => {
     btn.addEventListener("click", () => {
       modalNewRun.classList.add("hidden");
       modalHistory.classList.add("hidden");
       if (modalProfile) modalProfile.classList.add("hidden");
+      if (modalAiSettings) modalAiSettings.classList.add("hidden");
     });
   });
 
@@ -1099,6 +1296,7 @@ document.addEventListener("DOMContentLoaded", () => {
     if (e.target === modalNewRun) modalNewRun.classList.add("hidden");
     if (e.target === modalHistory) modalHistory.classList.add("hidden");
     if (e.target === modalProfile) modalProfile.classList.add("hidden");
+    if (e.target === modalAiSettings) modalAiSettings.classList.add("hidden");
     if (e.target === modalTrailer) closeTrailerModal();
   });
 

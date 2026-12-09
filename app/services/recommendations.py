@@ -19,7 +19,7 @@ from app.core.errors import (
     UpstreamErrorException,
 )
 from app.integrations.llm.base import LLMProvider
-from app.integrations.llm.gemini import GeminiLLMClient
+from app.integrations.llm.factory import create_llm_provider, get_llm_batch_size
 from app.models.history import WatchHistory
 from app.models.media import MediaItem
 from app.models.recommendation import Recommendation, RecommendationRun, UserDecision
@@ -305,10 +305,13 @@ class SemanticScorer:
     def __init__(
         self,
         llm_provider: Optional[LLMProvider] = None,
-        batch_size: int = DEFAULT_BATCH_SIZE,
+        batch_size: Optional[int] = None,
     ):
-        self.llm_provider = llm_provider or GeminiLLMClient()
-        self.batch_size = max(1, batch_size)
+        self.llm_provider = llm_provider or create_llm_provider()
+        effective_batch = (
+            batch_size if batch_size is not None else get_llm_batch_size(self.llm_provider)
+        )
+        self.batch_size = max(1, effective_batch)
 
     def _create_prompt(
         self,
@@ -646,8 +649,21 @@ class RecommendationService:
         llm_provider: Optional[LLMProvider] = None,
     ):
         self.discovery = discovery_service or DiscoveryService()
-        self.llm_provider = llm_provider or GeminiLLMClient()
-        self.semantic_scorer = SemanticScorer(llm_provider=self.llm_provider)
+        self._explicit_llm_provider = llm_provider
+        self.llm_provider = llm_provider or create_llm_provider()
+        self.semantic_scorer = SemanticScorer(
+            llm_provider=self.llm_provider,
+            batch_size=get_llm_batch_size(self.llm_provider),
+        )
+
+    def _refresh_llm_provider(self, db: Session) -> None:
+        """Refreshes LLMProvider from DB settings within an open session."""
+        if self._explicit_llm_provider is None:
+            self.llm_provider = create_llm_provider(db=db)
+            self.semantic_scorer = SemanticScorer(
+                llm_provider=self.llm_provider,
+                batch_size=get_llm_batch_size(self.llm_provider),
+            )
 
     def get_active_profile(
         self, db: Session, force_version: Optional[str] = None
@@ -677,6 +693,7 @@ class RecommendationService:
         request: Optional[RecommendationRunCreateRequest] = None,
     ) -> RecommendationRun:
         """Validates active profile and creates a pending RecommendationRun record."""
+        self._refresh_llm_provider(db)
         req = request or RecommendationRunCreateRequest()
         profile_model, _ = self.get_active_profile(
             db, force_version=req.force_profile_version
@@ -837,6 +854,7 @@ class RecommendationService:
         try:
             # Step 1: Load profile, favorites & exclusions, mark running (short session)
             with session_factory() as db:
+                self._refresh_llm_provider(db)
                 run = self.get_run(db, run_id)
                 profile_model, profile_content = self.get_active_profile(
                     db, force_version=req.force_profile_version

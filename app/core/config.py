@@ -48,7 +48,14 @@ class Settings(BaseSettings):
         """Returns SIMKL_REFRESH_TOKEN if set."""
         return self.SIMKL_REFRESH_TOKEN
 
-    # LLM Provider (Google Gemini)
+    # LLM Provider Configuration
+    LLM_PROVIDER: str = "gemini"  # "gemini" | "openai_compat"
+    LLM_BASE_URL: str | None = None
+    LLM_API_KEY: SecretStr | None = None
+    LLM_MODEL: str | None = None
+    LLM_TIMEOUT_SECONDS: float | None = None  # None -> 15s for gemini, 60s for openai_compat
+
+    # Legacy / Gemini-specific defaults
     GEMINI_API_KEY: SecretStr | None = None
     GEMINI_MODEL: str | None = None
 

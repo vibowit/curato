@@ -14,7 +14,7 @@ from app.core.errors import (
     ValidationException,
 )
 from app.integrations.llm.base import LLMProvider
-from app.integrations.llm.gemini import GeminiLLMClient
+from app.integrations.llm.factory import create_llm_provider
 from app.models.history import WatchHistory
 from app.models.media import MediaItem
 from app.models.sync import SyncState
@@ -38,7 +38,8 @@ class TasteService:
     """
 
     def __init__(self, llm_provider: Optional[LLMProvider] = None):
-        self.llm_provider = llm_provider or GeminiLLMClient()
+        self._explicit_llm_provider = llm_provider
+        self.llm_provider = llm_provider or create_llm_provider()
 
     def extract_history_dataset(
         self, db: Session, request: Optional[TasteProfileGenerateRequest] = None
@@ -194,6 +195,8 @@ class TasteService:
         self, db: Session, request: Optional[TasteProfileGenerateRequest] = None
     ) -> TasteProfile:
         """Extracts history, prompts LLM, validates output, and saves new active profile."""
+        if self._explicit_llm_provider is None:
+            self.llm_provider = create_llm_provider(db=db)
         req = request or TasteProfileGenerateRequest()
         dataset = self.extract_history_dataset(db, req)
 

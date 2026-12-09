@@ -127,8 +127,13 @@ Settings are managed via environment variables (or `.env` file):
 | `SIMKL_CLIENT_SECRET` | Simkl Developer Client Secret | Required |
 | `SIMKL_USER_TOKEN` | Simkl User Access Token (obtainable via `scripts/get_simkl_token.py`) | Required |
 | `TMDB_API_KEY` | TMDB API Read Access Key or v3 API Key | Required |
-| `GEMINI_API_KEY` | Google Gemini API Key | Required |
-| `GEMINI_MODEL` | Target Gemini model | `gemini-2.5-flash` |
+| `GEMINI_API_KEY` | Google Gemini API Key (required when `LLM_PROVIDER=gemini`) | Optional if `openai_compat` |
+| `GEMINI_MODEL` | Target Gemini model | `gemini-3.1-flash-lite` |
+| `LLM_PROVIDER` | Active LLM provider (`gemini` or `openai_compat`) | `gemini` |
+| `LLM_BASE_URL` | Base URL for OpenAI-compatible APIs (e.g. `http://localhost:11434/v1` for Ollama) | `None` |
+| `LLM_API_KEY` | API key for `openai_compat` (optional for local Ollama) or `gemini` | `None` |
+| `LLM_MODEL` | Model identifier for the selected LLM provider | Provider default |
+| `LLM_TIMEOUT_SECONDS` | Request timeout in seconds | `15` (`gemini`) / `60` (`openai_compat`) |
 | `MCP_API_KEY` | Bearer token protecting `/mcp/sse` endpoints | Optional (recommended) |
 | `SCHEDULER_ENABLED` | Run weekly automated recommendations in the background | `false` |
 | `SQLITE_DB_PATH` | Path to the SQLite database file | `/app/data/movie_recommend.db` |

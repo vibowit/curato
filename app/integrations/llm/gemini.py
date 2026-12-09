@@ -1,7 +1,6 @@
 import asyncio
 import json
 import logging
-import re
 from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
@@ -12,6 +11,7 @@ from app.core.errors import (
     RateLimitedException,
     UpstreamErrorException,
 )
+from app.integrations.llm.utils import clean_json_text
 
 logger = logging.getLogger("movie_recommend.integrations.llm.gemini")
 
@@ -69,11 +69,7 @@ class GeminiLLMClient:
     @staticmethod
     def _clean_json_text(text: str) -> str:
         """Strips markdown code blocks if the LLM output wrapped the JSON."""
-        cleaned = text.strip()
-        if cleaned.startswith("```"):
-            cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
-            cleaned = re.sub(r"\s*```$", "", cleaned)
-        return cleaned.strip()
+        return clean_json_text(text)
 
     async def discover_models(self, client: httpx.AsyncClient) -> List[Tuple[str, str]]:
         """Queries Google's ListModels endpoint to get all supported models for this API key."""
