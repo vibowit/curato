@@ -159,7 +159,7 @@ Szczegółowy plan techniczny: patrz [docs/plans/plan-seriale-jakosc-rekomendacj
 -   [x] **13.1. Uniwersalny `LLMProvider` (Ollama / OpenAI-compatible API)**:
     - Szczegółowy plan techniczny: patrz [docs/plans/plan-etap-13-1-llm-provider.md](docs/plans/plan-etap-13-1-llm-provider.md).
     - Obsługa lokalnych modeli (Ollama, LM Studio, vLLM) oraz API zgodnych z OpenAI (OpenAI, OpenRouter, Groq) przy użyciu wbudowanego `httpx`, z pełną kompatybilnością wsteczną dla `GEMINI_*`.
--   [ ] **13.2. Tryb "Na dziś wieczór" — Ad-hoc Mood & Constraint Filters**:
+-   [x] **13.2. Tryb "Na dziś wieczór" — Ad-hoc Mood & Constraint Filters**:
     - Opcjonalne parametry generowania pojedynczej edycji (`mood_prompt`, maksymalny czas trwania, zakres lat, typ mediów) w UI, API oraz MCP.
 -   [ ] **13.3. Import historii z Letterboxd (ZIP/CSV) i Trakt.tv**:
     - Parser eksportu Letterboxd (`ratings.csv`, `watched.csv`, `watchlist.csv`) oraz adapter Trakt.tv rozwiązujące problem *cold-start* dla użytkowników spoza Simkl.

@@ -369,6 +369,9 @@ class TMDBClient:
         sort_by: str = "popularity.desc",
         vote_count_gte: int = 50,
         vote_average_gte: Optional[float] = None,
+        with_runtime_lte: Optional[int] = None,
+        release_date_gte: Optional[str] = None,
+        release_date_lte: Optional[str] = None,
         page: int = 1,
     ) -> Dict[str, Any]:
         """Discovers movies matching criteria."""
@@ -386,6 +389,12 @@ class TMDBClient:
             params["with_crew"] = with_crew
         if vote_average_gte is not None:
             params["vote_average.gte"] = vote_average_gte
+        if with_runtime_lte is not None:
+            params["with_runtime.lte"] = with_runtime_lte
+        if release_date_gte:
+            params["primary_release_date.gte"] = release_date_gte
+        if release_date_lte:
+            params["primary_release_date.lte"] = release_date_lte
 
         return await self._request("GET", "/discover/movie", params=params)
 
@@ -396,6 +405,9 @@ class TMDBClient:
         sort_by: str = "popularity.desc",
         vote_count_gte: int = 30,
         vote_average_gte: Optional[float] = None,
+        with_runtime_lte: Optional[int] = None,
+        first_air_date_gte: Optional[str] = None,
+        first_air_date_lte: Optional[str] = None,
         page: int = 1,
     ) -> Dict[str, Any]:
         """Discovers TV shows matching criteria."""
@@ -411,6 +423,12 @@ class TMDBClient:
             params["without_genres"] = without_genres
         if vote_average_gte is not None:
             params["vote_average.gte"] = vote_average_gte
+        if with_runtime_lte is not None:
+            params["with_runtime.lte"] = with_runtime_lte
+        if first_air_date_gte:
+            params["first_air_date.gte"] = first_air_date_gte
+        if first_air_date_lte:
+            params["first_air_date.lte"] = first_air_date_lte
 
         return await self._request("GET", "/discover/tv", params=params)
 

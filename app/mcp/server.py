@@ -186,11 +186,25 @@ async def generate_recommendations(
     show_limit: int = 5,
     language: Optional[str] = None,
     include_wildcards: bool = True,
+    mood_prompt: Optional[str] = None,
+    max_runtime_minutes: Optional[int] = None,
+    year_min: Optional[int] = None,
+    year_max: Optional[int] = None,
+    media_type: str = "all",
 ) -> Dict[str, Any]:
     """Generates a new recommendation edition (movies & shows) based on active profile.
 
-    Supports optional language parameter (e.g. 'pl', 'en') and include_wildcards flag.
+    Supports optional language ('pl', 'en'), include_wildcards, and ad-hoc 'Tonight Mode'
+    filters: mood_prompt, max_runtime_minutes, year_min, year_max,
+    and media_type ('all', 'movie', 'show').
     """
+    media_type_clean = media_type.strip().lower()
+    if media_type_clean not in {"all", "movie", "show"}:
+        return {
+            "error": True,
+            "message": f"Niepoprawny media_type '{media_type}'. Dozwolone: 'all', 'movie', 'show'.",
+        }
+
     try:
         with SessionLocal() as db:
             service = RecommendationService()
@@ -200,6 +214,11 @@ async def generate_recommendations(
                 mode="on_demand",
                 language=language,
                 include_wildcards=include_wildcards,
+                mood_prompt=mood_prompt,
+                max_runtime_minutes=max_runtime_minutes,
+                year_min=year_min,
+                year_max=year_max,
+                media_type=media_type_clean,  # type: ignore[arg-type]
             )
             run = await service.create_recommendation_run(db=db, request=req)
             schema = service.to_read_schema(run)
@@ -211,6 +230,7 @@ async def generate_recommendations(
                 "profile_version": schema.profile_version,
                 "created_at": schema.created_at.isoformat() if schema.created_at else None,
                 "summary": schema.summary,
+                "parameters": schema.parameters,
                 "total_recommendations": len(schema.recommendations),
             }
     except Exception as e:
@@ -265,6 +285,7 @@ async def get_recommendations(run_id: Optional[int] = None) -> Dict[str, Any]:
                 "created_at": schema.created_at.isoformat() if schema.created_at else None,
                 "profile_version": schema.profile_version,
                 "summary": schema.summary,
+                "parameters": schema.parameters,
                 "recommendations": items,
             }
     except Exception as e:

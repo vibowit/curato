@@ -374,3 +374,91 @@ async def test_hydrate_missing_overviews_fetches_en_us_fallback():
     assert cands[0].overview == "A gripping English description of the movie."
     assert cands[1].overview == "Ten film ma już pełny, wystarczająco długi opis po polsku."
     assert requested_langs == [("/3/movie/501", "en-US")]
+
+
+@pytest.mark.asyncio
+async def test_discover_candidates_tonight_mode_filters():
+    """Verifies Tonight Mode ad-hoc filters: media_type='movie', runtime, year range, mood."""
+    from app.schemas.taste import TasteProfileContent
+
+    sample_profile = TasteProfileContent.model_validate(
+        {
+            "summary": "Crime & Sci-Fi fan",
+            "genres": [{"name": "Thriller", "weight": 0.9, "confidence": 0.9}],
+            "themes": [],
+            "directors_or_creators": [],
+            "anti_preferences": [],
+            "temporary_interests": [],
+        }
+    )
+    captured_requests: list[tuple[str, dict[str, str]]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        params = dict(request.url.params)
+        captured_requests.append((request.url.path, params))
+        if request.url.path == "/3/discover/movie":
+            if params.get("with_genres") == "35":
+                return httpx.Response(
+                    200,
+                    json={
+                        "results": [
+                            {
+                                "id": 9002,
+                                "title": "Light Crime Comedy",
+                                "release_date": "2018-05-10",
+                                "genre_ids": [35, 80],
+                                "vote_average": 7.6,
+                                "vote_count": 300,
+                                "popularity": 25.0,
+                                "overview": "A light and funny caper.",
+                            }
+                        ]
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {
+                            "id": 9001,
+                            "title": "Profile Thriller",
+                            "release_date": "2019-03-15",
+                            "genre_ids": [53],
+                            "vote_average": 7.9,
+                            "vote_count": 400,
+                            "popularity": 30.0,
+                            "overview": "A tense thriller.",
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(200, json={"results": []})
+
+    transport = httpx.MockTransport(handler)
+    client = TMDBClient(api_key="test_key", transport=transport)
+    service = DiscoveryService(tmdb_client=client)
+
+    candidates = await service.discover_candidates(
+        db=None,
+        profile=sample_profile,
+        media_type="movie",
+        max_runtime_minutes=110,
+        year_min=2015,
+        year_max=2022,
+        mood_prompt="lekka komedia",
+        max_pages=1,
+    )
+
+    assert len(candidates) >= 1
+    assert all(c.media_type == "movie" for c in candidates)
+    assert any(c.source_strategy == "ad_hoc_mood" for c in candidates)
+
+    # Ensure no TV endpoints were called when media_type='movie'
+    assert all("/tv" not in path for path, _ in captured_requests)
+
+    discover_movie_calls = [p for path, p in captured_requests if path == "/3/discover/movie"]
+    assert len(discover_movie_calls) >= 1
+    for params in discover_movie_calls:
+        assert params.get("with_runtime.lte") == "110"
+        assert params.get("primary_release_date.gte") == "2015-01-01"
+        assert params.get("primary_release_date.lte") == "2022-12-31"

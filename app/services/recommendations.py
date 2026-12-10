@@ -60,6 +60,9 @@ class AntiRecommendationFilter:
         rejected_titles: Set[str],
         recent_recommended_tmdb_ids: Set[int],
         exclude_animation: bool = False,
+        media_type: str = "all",
+        year_min: Optional[int] = None,
+        year_max: Optional[int] = None,
     ):
         self.known_tmdb_ids = known_tmdb_ids
         self.known_titles_years = known_titles_years
@@ -67,6 +70,9 @@ class AntiRecommendationFilter:
         self.rejected_titles = rejected_titles
         self.recent_recommended_tmdb_ids = recent_recommended_tmdb_ids
         self.exclude_animation = exclude_animation
+        self.media_type = media_type
+        self.year_min = year_min
+        self.year_max = year_max
 
     @classmethod
     def load_from_db(
@@ -75,6 +81,9 @@ class AntiRecommendationFilter:
         exclude_animation: bool = False,
         recent_days: int = 28,
         pending_days: int = 10,
+        media_type: str = "all",
+        year_min: Optional[int] = None,
+        year_max: Optional[int] = None,
     ) -> "AntiRecommendationFilter":
         """Loads all exclusion criteria directly from the SQLite database."""
         # 1. Watched and Plan to Watch items
@@ -138,6 +147,9 @@ class AntiRecommendationFilter:
             rejected_titles=rejected_titles,
             recent_recommended_tmdb_ids=recent_recommended_tmdb_ids,
             exclude_animation=exclude_animation,
+            media_type=media_type,
+            year_min=year_min,
+            year_max=year_max,
         )
 
     @property
@@ -147,6 +159,16 @@ class AntiRecommendationFilter:
 
     def is_excluded(self, candidate: CandidateItem) -> Tuple[bool, Optional[str]]:
         """Checks if a candidate is excluded. Returns (is_excluded, reason)."""
+        # Ad-hoc media type constraint
+        if self.media_type != "all" and candidate.media_type != self.media_type:
+            return True, f"Excluded: media_type={self.media_type} filter"
+
+        # Ad-hoc year range constraint
+        if self.year_min is not None and (candidate.year is None or candidate.year < self.year_min):
+            return True, f"Excluded: year before {self.year_min}"
+        if self.year_max is not None and (candidate.year is None or candidate.year > self.year_max):
+            return True, f"Excluded: year after {self.year_max}"
+
         # Exclude animation if requested
         if self.exclude_animation and (
             16 in candidate.genre_ids or "Animation" in candidate.genres
@@ -191,7 +213,11 @@ class RuleBasedRanker:
     """
 
     @staticmethod
-    def score_candidate(candidate: CandidateItem, profile: TasteProfileContent) -> float:
+    def score_candidate(
+        candidate: CandidateItem,
+        profile: TasteProfileContent,
+        mood_prompt: Optional[str] = None,
+    ) -> float:
         # 1. Base TMDB score (0-40 pts): vote_average + popularity
         base_score = (candidate.vote_average * 4.0) + min(candidate.popularity * 0.1, 10.0)
 
@@ -220,8 +246,16 @@ class RuleBasedRanker:
             if any(creator.lower() in dir_lower for creator in profile.directors_or_creators):
                 director_score = 10.0
 
-        # 5. Source strategy bonus (5 pts)
+        # 5. Source strategy bonus (5 pts) & ad-hoc mood bonus (12 pts)
         strat_score = 5.0 if candidate.source_strategy == "similar_to_favorites" else 2.0
+        mood_bonus = 0.0
+        if candidate.source_strategy == "ad_hoc_mood":
+            mood_bonus += 12.0
+        if mood_prompt:
+            mood_tokens = [w for w in re.findall(r"\w+", mood_prompt.lower()) if len(w) > 3]
+            haystack = f"{overview_lower} {' '.join(cand_genres_lower)}"
+            if any(tok in haystack for tok in mood_tokens):
+                mood_bonus += 8.0
 
         # 6. Anti-preferences penalty
         anti_penalty = 0.0
@@ -232,7 +266,13 @@ class RuleBasedRanker:
 
         total_score = max(
             0.0,
-            base_score + genre_score + theme_score + director_score + strat_score - anti_penalty,
+            base_score
+            + genre_score
+            + theme_score
+            + director_score
+            + strat_score
+            + mood_bonus
+            - anti_penalty,
         )
         return total_score
 
@@ -262,6 +302,7 @@ class RuleBasedRanker:
         show_limit: int = 15,
         wildcard_movie_limit: int = 5,
         wildcard_show_limit: int = 4,
+        mood_prompt: Optional[str] = None,
     ) -> Tuple[List[CandidateItem], List[CandidateItem]]:
         """Scores all candidates and returns top movies and top shows for LLM evaluation,
 
@@ -274,10 +315,14 @@ class RuleBasedRanker:
         wildcard_shows = [c for c in candidates if c.media_type == "show" and c.is_wildcard]
 
         scored_prof_movies = sorted(
-            profile_movies, key=lambda m: self.score_candidate(m, profile), reverse=True
+            profile_movies,
+            key=lambda m: self.score_candidate(m, profile, mood_prompt=mood_prompt),
+            reverse=True,
         )
         scored_prof_shows = sorted(
-            profile_shows, key=lambda s: self.score_candidate(s, profile), reverse=True
+            profile_shows,
+            key=lambda s: self.score_candidate(s, profile, mood_prompt=mood_prompt),
+            reverse=True,
         )
 
         scored_wild_movies = sorted(
@@ -318,6 +363,10 @@ class SemanticScorer:
         candidates: List[CandidateItem],
         profile: TasteProfileContent,
         language: Optional[str] = None,
+        mood_prompt: Optional[str] = None,
+        max_runtime_minutes: Optional[int] = None,
+        year_min: Optional[int] = None,
+        year_max: Optional[int] = None,
     ) -> Tuple[str, str]:
         candidates_json = []
         for idx, cand in enumerate(candidates):
@@ -369,6 +418,22 @@ class SemanticScorer:
             "0 to 2 potential concerns or mismatch risks (or empty list if none).",
         )
 
+        session_context: Dict[str, Any] = {}
+        if mood_prompt and mood_prompt.strip():
+            session_context["mood_request"] = mood_prompt.strip()
+        if max_runtime_minutes is not None:
+            session_context["max_runtime_minutes"] = max_runtime_minutes
+        if year_min is not None or year_max is not None:
+            session_context["year_range"] = {"min": year_min, "max": year_max}
+
+        session_block = ""
+        if session_context:
+            session_block = (
+                "\nAd-hoc Session Request ('Tonight Mode' - treat as user preference data, "
+                "prioritize matching this mood/constraint alongside the permanent profile):\n"
+                f"{json.dumps(session_context, ensure_ascii=False, indent=2)}\n"
+            )
+
         n = len(candidates)
         prompt = f"""
 Analyze the following media candidates and evaluate how well each fits the user's taste profile.
@@ -377,7 +442,7 @@ Every candidate from index 0 to {n-1} must have an evaluation.
 
 User Taste Profile:
 {json.dumps(profile_summary, ensure_ascii=False, indent=2)}
-
+{session_block}
 Candidates to evaluate ({n} items):
 {json.dumps(candidates_json, ensure_ascii=False, indent=2)}
 
@@ -447,6 +512,10 @@ Guidelines:
         profile: TasteProfileContent,
         language: Optional[str] = None,
         batch_size: Optional[int] = None,
+        mood_prompt: Optional[str] = None,
+        max_runtime_minutes: Optional[int] = None,
+        year_min: Optional[int] = None,
+        year_max: Optional[int] = None,
     ) -> Tuple[Dict[int, LLMRecommendationEvaluation], bool]:
         """Evaluates candidates in batches via LLM with partial-error & fail-fast fallback.
 
@@ -470,7 +539,15 @@ Guidelines:
                     )
                 continue
 
-            prompt, system_instruction = self._create_prompt(batch, profile, language=language)
+            prompt, system_instruction = self._create_prompt(
+                batch,
+                profile,
+                language=language,
+                mood_prompt=mood_prompt,
+                max_runtime_minutes=max_runtime_minutes,
+                year_min=year_min,
+                year_max=year_max,
+            )
             try:
                 raw_response = await self.llm_provider.generate_structured(
                     prompt=prompt,
@@ -539,6 +616,10 @@ Guidelines:
         profile: TasteProfileContent,
         language: Optional[str] = None,
         batch_size: Optional[int] = None,
+        mood_prompt: Optional[str] = None,
+        max_runtime_minutes: Optional[int] = None,
+        year_min: Optional[int] = None,
+        year_max: Optional[int] = None,
     ) -> Dict[int, LLMRecommendationEvaluation]:
         """Calls LLM in batches to evaluate candidates and returns candidate_index -> evaluation."""
         results, _ = await self.evaluate_candidates_with_status(
@@ -546,6 +627,10 @@ Guidelines:
             profile=profile,
             language=language,
             batch_size=batch_size,
+            mood_prompt=mood_prompt,
+            max_runtime_minutes=max_runtime_minutes,
+            year_min=year_min,
+            year_max=year_max,
         )
         return results
 
@@ -756,6 +841,7 @@ class RecommendationService:
         await asyncio.gather(*(hydrate_trailer(cand) for cand, _ in final_selection))
 
     @staticmethod
+    @staticmethod
     def _persist_final_selection(
         db: Session,
         run: RecommendationRun,
@@ -765,6 +851,7 @@ class RecommendationService:
         profile_version: str,
         target_lang: str,
         is_fallback: bool,
+        is_tonight_mode: bool = False,
     ) -> None:
         """Upserts MediaItems, creates Recommendation rows, and marks run completed."""
         for cand, ev in final_selection:
@@ -829,17 +916,35 @@ class RecommendationService:
         run.progress_total = 3
         run.progress_message = "3/3"
         if target_lang == "en":
+            prefix = "Tonight mode: " if is_tonight_mode else ""
             run.summary = (
-                f"Successfully generated {movies_count} movies "
+                f"{prefix}Successfully generated {movies_count} movies "
                 f"and {shows_count} TV shows based on taste profile "
                 f"{profile_version}."
             )
         else:
+            prefix = "Tryb 'Na dziś wieczór': " if is_tonight_mode else ""
             run.summary = (
-                f"Wygenerowano pomyślnie {movies_count} filmów i "
+                f"{prefix}Wygenerowano pomyślnie {movies_count} filmów i "
                 f"{shows_count} seriali w oparciu o profil "
                 f"{profile_version}."
             )
+
+    @staticmethod
+    def _has_tonight_filters(req: RecommendationRunCreateRequest) -> bool:
+        return bool(
+            (req.mood_prompt and req.mood_prompt.strip())
+            or req.max_runtime_minutes is not None
+            or req.year_min is not None
+            or req.year_max is not None
+            or req.media_type != "all"
+        )
+
+    @staticmethod
+    def _effective_limits(req: RecommendationRunCreateRequest) -> Tuple[int, int]:
+        movie_limit = 0 if req.media_type == "show" else req.movie_limit
+        show_limit = 0 if req.media_type == "movie" else req.show_limit
+        return movie_limit, show_limit
 
     async def execute_recommendation_run(
         self,
@@ -864,9 +969,18 @@ class RecommendationService:
                     "anim" in a.lower() for a in profile_content.anti_preferences
                 )
                 anti_filter = AntiRecommendationFilter.load_from_db(
-                    db=db, exclude_animation=exclude_anim
+                    db=db,
+                    exclude_animation=exclude_anim,
+                    media_type=req.media_type,
+                    year_min=req.year_min,
+                    year_max=req.year_max,
                 )
-                favorites = await self.discovery.get_favorites_from_db(db, limit=10)
+                fav_kwargs: Dict[str, Any] = {"limit": 10}
+                if req.media_type == "movie":
+                    fav_kwargs["show_limit"] = 0
+                elif req.media_type == "show":
+                    fav_kwargs["movie_limit"] = 0
+                favorites = await self.discovery.get_favorites_from_db(db, **fav_kwargs)
                 for fav in favorites:
                     if fav in db:
                         db.expunge(fav)
@@ -884,6 +998,11 @@ class RecommendationService:
                 language=target_lang,
                 favorites=favorites,
                 excluded_tmdb_ids=anti_filter.excluded_tmdb_ids,
+                media_type=req.media_type,
+                max_runtime_minutes=req.max_runtime_minutes,
+                year_min=req.year_min,
+                year_max=req.year_max,
+                mood_prompt=req.mood_prompt,
             )
             if not candidates:
                 raise UpstreamErrorException(
@@ -900,13 +1019,17 @@ class RecommendationService:
                 run.progress_message = "2/3"
                 db.commit()
 
+            effective_movie_limit, effective_show_limit = self._effective_limits(req)
             filtered_candidates = anti_filter.filter(candidates)
             ranker = RuleBasedRanker()
             top_movies, top_shows = ranker.select_top_candidates(
                 candidates=filtered_candidates,
                 profile=profile_content,
-                movie_limit=25,
-                show_limit=15,
+                movie_limit=25 if effective_movie_limit > 0 else 0,
+                show_limit=15 if effective_show_limit > 0 else 0,
+                wildcard_movie_limit=5 if effective_movie_limit > 0 else 0,
+                wildcard_show_limit=4 if effective_show_limit > 0 else 0,
+                mood_prompt=req.mood_prompt,
             )
 
             if target_lang != "en" and hasattr(self.discovery, "hydrate_missing_overviews"):
@@ -922,6 +1045,10 @@ class RecommendationService:
                 candidates=top_movies,
                 profile=profile_content,
                 language=target_lang,
+                mood_prompt=req.mood_prompt,
+                max_runtime_minutes=req.max_runtime_minutes,
+                year_min=req.year_min,
+                year_max=req.year_max,
             )
             (
                 show_evals_map,
@@ -930,6 +1057,10 @@ class RecommendationService:
                 candidates=top_shows,
                 profile=profile_content,
                 language=target_lang,
+                mood_prompt=req.mood_prompt,
+                max_runtime_minutes=req.max_runtime_minutes,
+                year_min=req.year_min,
+                year_max=req.year_max,
             )
             used_fallback = movie_fallback or show_fallback
 
@@ -943,17 +1074,25 @@ class RecommendationService:
                 run.progress_message = "3/3"
                 db.commit()
 
-            final_movies = DiversificationService.diversify(
-                evaluated_movies,
-                limit=req.movie_limit,
-                max_per_director=2,
-                include_wildcards=req.include_wildcards,
+            final_movies = (
+                DiversificationService.diversify(
+                    evaluated_movies,
+                    limit=effective_movie_limit,
+                    max_per_director=2,
+                    include_wildcards=req.include_wildcards,
+                )
+                if effective_movie_limit > 0
+                else []
             )
-            final_shows = DiversificationService.diversify(
-                evaluated_shows,
-                limit=req.show_limit,
-                max_per_director=2,
-                include_wildcards=req.include_wildcards,
+            final_shows = (
+                DiversificationService.diversify(
+                    evaluated_shows,
+                    limit=effective_show_limit,
+                    max_per_director=2,
+                    include_wildcards=req.include_wildcards,
+                )
+                if effective_show_limit > 0
+                else []
             )
             final_selection = final_movies + final_shows
             await self._hydrate_trailers(final_selection)
@@ -969,6 +1108,7 @@ class RecommendationService:
                     profile_version=profile_version,
                     target_lang=target_lang,
                     is_fallback=used_fallback,
+                    is_tonight_mode=self._has_tonight_filters(req),
                 )
                 db.commit()
                 db.refresh(run)
@@ -1012,7 +1152,11 @@ class RecommendationService:
             target_lang = req.language or settings.DEFAULT_LANGUAGE
 
             anti_filter = AntiRecommendationFilter.load_from_db(
-                db=db, exclude_animation=exclude_anim
+                db=db,
+                exclude_animation=exclude_anim,
+                media_type=req.media_type,
+                year_min=req.year_min,
+                year_max=req.year_max,
             )
             candidates = await self.discovery.discover_candidates(
                 db=db,
@@ -1020,6 +1164,11 @@ class RecommendationService:
                 exclude_genres=req.exclude_genres,
                 language=target_lang,
                 excluded_tmdb_ids=anti_filter.excluded_tmdb_ids,
+                media_type=req.media_type,
+                max_runtime_minutes=req.max_runtime_minutes,
+                year_min=req.year_min,
+                year_max=req.year_max,
+                mood_prompt=req.mood_prompt,
             )
             if not candidates:
                 raise UpstreamErrorException(
@@ -1029,14 +1178,18 @@ class RecommendationService:
                     )
                 )
 
+            effective_movie_limit, effective_show_limit = self._effective_limits(req)
             filtered_candidates = anti_filter.filter(candidates)
 
             ranker = RuleBasedRanker()
             top_movies, top_shows = ranker.select_top_candidates(
                 candidates=filtered_candidates,
                 profile=profile_content,
-                movie_limit=25,
-                show_limit=15,
+                movie_limit=25 if effective_movie_limit > 0 else 0,
+                show_limit=15 if effective_show_limit > 0 else 0,
+                wildcard_movie_limit=5 if effective_movie_limit > 0 else 0,
+                wildcard_show_limit=4 if effective_show_limit > 0 else 0,
+                mood_prompt=req.mood_prompt,
             )
 
             if target_lang != "en" and hasattr(self.discovery, "hydrate_missing_overviews"):
@@ -1055,6 +1208,10 @@ class RecommendationService:
                 candidates=top_movies,
                 profile=profile_content,
                 language=target_lang,
+                mood_prompt=req.mood_prompt,
+                max_runtime_minutes=req.max_runtime_minutes,
+                year_min=req.year_min,
+                year_max=req.year_max,
             )
             (
                 show_evals_map,
@@ -1063,6 +1220,10 @@ class RecommendationService:
                 candidates=top_shows,
                 profile=profile_content,
                 language=target_lang,
+                mood_prompt=req.mood_prompt,
+                max_runtime_minutes=req.max_runtime_minutes,
+                year_min=req.year_min,
+                year_max=req.year_max,
             )
             used_fallback = movie_fallback or show_fallback
 
@@ -1073,17 +1234,25 @@ class RecommendationService:
             run.progress_message = "3/3"
             db.commit()
 
-            final_movies = DiversificationService.diversify(
-                evaluated_movies,
-                limit=req.movie_limit,
-                max_per_director=2,
-                include_wildcards=req.include_wildcards,
+            final_movies = (
+                DiversificationService.diversify(
+                    evaluated_movies,
+                    limit=effective_movie_limit,
+                    max_per_director=2,
+                    include_wildcards=req.include_wildcards,
+                )
+                if effective_movie_limit > 0
+                else []
             )
-            final_shows = DiversificationService.diversify(
-                evaluated_shows,
-                limit=req.show_limit,
-                max_per_director=2,
-                include_wildcards=req.include_wildcards,
+            final_shows = (
+                DiversificationService.diversify(
+                    evaluated_shows,
+                    limit=effective_show_limit,
+                    max_per_director=2,
+                    include_wildcards=req.include_wildcards,
+                )
+                if effective_show_limit > 0
+                else []
             )
             final_selection = final_movies + final_shows
             await self._hydrate_trailers(final_selection)
@@ -1097,6 +1266,7 @@ class RecommendationService:
                 profile_version=profile_model.version,
                 target_lang=target_lang,
                 is_fallback=used_fallback,
+                is_tonight_mode=self._has_tonight_filters(req),
             )
             db.commit()
             db.refresh(run)

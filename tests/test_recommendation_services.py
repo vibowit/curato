@@ -1284,3 +1284,157 @@ async def test_semantic_scorer_does_not_fail_fast_on_parse_error(
     assert used_fallback is True
     assert evals[1].match_score == 88.0
     assert evals[1].reason == "Recovered on batch 2"
+
+
+def test_anti_recommendation_filter_year_and_media_type():
+    """Verifies AntiRecommendationFilter enforces ad-hoc media_type and year_min/year_max."""
+    from app.services.recommendations import AntiRecommendationFilter
+
+    flt = AntiRecommendationFilter(
+        known_tmdb_ids=set(),
+        known_titles_years=set(),
+        rejected_tmdb_ids=set(),
+        rejected_titles=set(),
+        recent_recommended_tmdb_ids=set(),
+        media_type="movie",
+        year_min=2010,
+        year_max=2020,
+    )
+
+    c_ok = CandidateItem(
+        tmdb_id=1, media_type="movie", title="Valid", year=2015, source_strategy="profile_genres"
+    )
+    c_show = CandidateItem(
+        tmdb_id=2, media_type="show", title="Show", year=2015, source_strategy="profile_genres"
+    )
+    c_old = CandidateItem(
+        tmdb_id=3, media_type="movie", title="Old", year=1999, source_strategy="profile_genres"
+    )
+    c_new = CandidateItem(
+        tmdb_id=4, media_type="movie", title="New", year=2024, source_strategy="profile_genres"
+    )
+    c_noyear = CandidateItem(
+        tmdb_id=5, media_type="movie", title="No Year", year=None, source_strategy="profile_genres"
+    )
+
+    filtered = flt.filter([c_ok, c_show, c_old, c_new, c_noyear])
+    assert [c.tmdb_id for c in filtered] == [1]
+
+
+def test_semantic_scorer_prompt_includes_tonight_mode_context(
+    sample_profile_content: TasteProfileContent,
+):
+    """Verifies SemanticScorer._create_prompt includes Tonight Mode mood & constraints."""
+    from app.services.recommendations import SemanticScorer
+
+    scorer = SemanticScorer(llm_provider=MockLLM())
+    candidates = [
+        CandidateItem(
+            tmdb_id=10,
+            media_type="movie",
+            title="Game Night",
+            year=2018,
+            genres=["Comedy", "Crime"],
+            source_strategy="ad_hoc_mood",
+        )
+    ]
+    prompt, _ = scorer._create_prompt(
+        candidates=candidates,
+        profile=sample_profile_content,
+        language="pl",
+        mood_prompt="lekka komedia kryminalna",
+        max_runtime_minutes=120,
+        year_min=2010,
+        year_max=2024,
+    )
+    assert "Tonight Mode" in prompt
+    assert "lekka komedia kryminalna" in prompt
+    assert '"max_runtime_minutes": 120' in prompt
+    assert '"min": 2010' in prompt
+
+
+@pytest.mark.asyncio
+async def test_execute_recommendation_run_tonight_mode_movie_only(test_db):
+    """Verifies Tonight Mode run with media_type='movie' skips shows and stores parameters."""
+    from sqlalchemy.orm import sessionmaker
+
+    from app.models.taste import TasteProfile
+    from app.services.recommendations import RecommendationService
+
+    taste_profile = TasteProfile(
+        version="v2.1-tonight",
+        profile_json=json.dumps(
+            {
+                "summary": "Lover of thrillers and sci-fi.",
+                "genres": [{"name": "Thriller", "weight": 0.9, "confidence": 0.9}],
+                "themes": [],
+                "directors_or_creators": [],
+                "anti_preferences": [],
+                "temporary_interests": [],
+            }
+        ),
+        active=True,
+    )
+    test_db.add(taste_profile)
+    test_db.commit()
+
+    class MockTonightDiscovery(DiscoveryService):
+        def __init__(self):
+            pass
+
+        async def get_favorites_from_db(self, *args, **kwargs):
+            return []
+
+        async def discover_candidates(self, *args, **kwargs):
+            return [
+                CandidateItem(
+                    tmdb_id=501,
+                    media_type="movie",
+                    title="Funny Movie 2019",
+                    year=2019,
+                    genres=["Comedy"],
+                    vote_average=7.8,
+                    source_strategy="ad_hoc_mood",
+                ),
+                CandidateItem(
+                    tmdb_id=502,
+                    media_type="show",
+                    title="Should Be Excluded Show",
+                    year=2019,
+                    genres=["Comedy"],
+                    vote_average=8.5,
+                    source_strategy="profile_genres",
+                ),
+            ]
+
+    session_factory = sessionmaker(bind=test_db.get_bind(), expire_on_commit=False)
+    service = RecommendationService(
+        discovery_service=MockTonightDiscovery(),
+        llm_provider=MockLLM(),
+    )
+    req = RecommendationRunCreateRequest(
+        movie_limit=1,
+        show_limit=2,
+        include_wildcards=False,
+        media_type="movie",
+        mood_prompt="lekka komedia",
+        max_runtime_minutes=120,
+        year_min=2015,
+        year_max=2023,
+        language="pl",
+    )
+    pending = service.init_recommendation_run(test_db, req)
+    completed = await service.execute_recommendation_run(
+        run_id=pending.id, request=req, session_factory=session_factory
+    )
+
+    assert completed.status == "completed"
+    assert "Na dziś wieczór" in (completed.summary or "")
+    with session_factory() as db:
+        reloaded = service.get_run(db, completed.id)
+        schema = service.to_read_schema(reloaded)
+        assert len(schema.recommendations) == 1
+        assert schema.recommendations[0].media_item.media_type == "movie"
+        assert schema.parameters["mood_prompt"] == "lekka komedia"
+        assert schema.parameters["media_type"] == "movie"
+        assert schema.parameters["max_runtime_minutes"] == 120

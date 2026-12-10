@@ -1616,3 +1616,94 @@ body {
     font-size: 0.8rem;
   }
 }
+
+/* Tonight Mode (Etap 13.2) */
+.tonight-mode-section {
+  margin-top: 1rem;
+  padding: 0.9rem 1rem;
+  border-radius: 10px;
+  border: 1px solid rgba(99, 102, 241, 0.25);
+  background: rgba(17, 24, 39, 0.55);
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+
+.tonight-mode-header {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  font-size: 0.875rem;
+  font-weight: 600;
+  color: #e2e8f0;
+}
+
+.tonight-mode-header svg {
+  color: #818cf8;
+  flex-shrink: 0;
+}
+
+.tonight-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0.75rem;
+}
+
+.tonight-field {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+}
+
+.tonight-label {
+  font-size: 0.78rem;
+  color: #94a3b8;
+}
+
+.tonight-input {
+  width: 100%;
+  padding: 0.5rem 0.65rem;
+  border-radius: 8px;
+  border: 1px solid rgba(148, 163, 184, 0.2);
+  background: #090d16;
+  color: #f8fafc;
+  font-size: 0.85rem;
+}
+
+.tonight-input:focus {
+  outline: none;
+  border-color: #6366f1;
+}
+
+.run-filters-badge {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+  margin-bottom: 0.75rem;
+  padding: 0.55rem 0.85rem;
+  border-radius: 8px;
+  border: 1px solid rgba(99, 102, 241, 0.3);
+  background: rgba(99, 102, 241, 0.08);
+  font-size: 0.8rem;
+  color: #cbd5e1;
+}
+
+.run-filters-prefix {
+  font-weight: 600;
+  color: #a5b4fc;
+}
+
+.run-filter-chip {
+  padding: 0.15rem 0.55rem;
+  border-radius: 999px;
+  background: rgba(99, 102, 241, 0.18);
+  color: #e0e7ff;
+  font-size: 0.78rem;
+}
+
+@media (max-width: 640px) {
+  .tonight-grid {
+    grid-template-columns: 1fr;
+  }
+}

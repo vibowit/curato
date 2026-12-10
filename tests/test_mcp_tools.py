@@ -382,3 +382,70 @@ async def test_get_trailer_tool_success_and_fallback(setup_mcp_db):
     assert not res3.is_error
     data3 = json.loads(res3.content[0].text)
     assert data3["error"] is True
+
+
+@pytest.mark.asyncio
+async def test_generate_recommendations_tonight_mode_and_invalid_media_type(setup_mcp_db):
+    """Verifies generate_recommendations passes Tonight Mode filters and validates media_type."""
+    # 1. Invalid media_type
+    res_invalid = await mcp_server.call_tool(
+        "generate_recommendations",
+        {"media_type": "anime"},
+    )
+    data_invalid = json.loads(res_invalid.content[0].text)
+    assert data_invalid["error"] is True
+
+    # 2. Valid Tonight Mode call
+    TestingSession = setup_mcp_db
+    with TestingSession() as db:
+        run = RecommendationRun(
+            status="completed",
+            profile_version="v1.0",
+            summary="Tonight mode: generated",
+            parameters_json=json.dumps(
+                {
+                    "movie_limit": 5,
+                    "show_limit": 5,
+                    "mood_prompt": "feel-good comedy",
+                    "max_runtime_minutes": 110,
+                    "year_min": 2010,
+                    "year_max": 2024,
+                    "media_type": "movie",
+                }
+            ),
+        )
+        db.add(run)
+        db.commit()
+        run_id = run.id
+
+    with patch("app.mcp.server.RecommendationService") as MockService:
+        instance = MockService.return_value
+        from app.services.recommendations import RecommendationService
+
+        instance.to_read_schema.side_effect = RecommendationService.to_read_schema
+        with TestingSession() as db:
+            db_run = db.get(RecommendationRun, run_id)
+            instance.create_recommendation_run = AsyncMock(return_value=db_run)
+
+            res = await mcp_server.call_tool(
+                "generate_recommendations",
+                {
+                    "movie_limit": 5,
+                    "mood_prompt": "feel-good comedy",
+                    "max_runtime_minutes": 110,
+                    "year_min": 2010,
+                    "year_max": 2024,
+                    "media_type": "movie",
+                },
+            )
+            assert not res.is_error
+            data = json.loads(res.content[0].text)
+            assert data["success"] is True
+            assert data["parameters"]["mood_prompt"] == "feel-good comedy"
+            assert data["parameters"]["media_type"] == "movie"
+            called_req = instance.create_recommendation_run.call_args.kwargs["request"]
+            assert called_req.mood_prompt == "feel-good comedy"
+            assert called_req.max_runtime_minutes == 110
+            assert called_req.year_min == 2010
+            assert called_req.year_max == 2024
+            assert called_req.media_type == "movie"

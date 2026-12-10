@@ -1,7 +1,7 @@
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class CandidateItem(BaseModel):
@@ -76,6 +76,43 @@ class RecommendationRunCreateRequest(BaseModel):
         default=True,
         description="Whether to include 1 wildcard movie and 1 wildcard show in recommendations",
     )
+    mood_prompt: Optional[str] = Field(
+        default=None,
+        max_length=500,
+        description="Ad-hoc mood or vibe prompt for this run (e.g. 'light comedy under 2h')",
+    )
+    max_runtime_minutes: Optional[int] = Field(
+        default=None,
+        ge=15,
+        le=400,
+        description="Maximum runtime in minutes",
+    )
+    year_min: Optional[int] = Field(
+        default=None,
+        ge=1900,
+        le=2035,
+        description="Minimum release / first-air year",
+    )
+    year_max: Optional[int] = Field(
+        default=None,
+        ge=1900,
+        le=2035,
+        description="Maximum release / first-air year",
+    )
+    media_type: Literal["all", "movie", "show"] = Field(
+        default="all",
+        description="Ad-hoc media type filter: 'all', 'movie', or 'show'",
+    )
+
+    @model_validator(mode="after")
+    def validate_year_range(self) -> "RecommendationRunCreateRequest":
+        if (
+            self.year_min is not None
+            and self.year_max is not None
+            and self.year_min > self.year_max
+        ):
+            raise ValueError("year_min cannot be greater than year_max")
+        return self
 
 
 class MediaItemSummary(BaseModel):

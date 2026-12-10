@@ -293,3 +293,60 @@ def test_get_recommendation_trailer_endpoint(app_client: TestClient, db_session:
     # 2. Test 404 for non-existent recommendation
     res_404 = app_client.get("/api/recommendations/999999/trailer")
     assert res_404.status_code == 404
+
+
+def test_create_recommendation_run_tonight_mode_and_validation(app_client, db_session):
+    """Verifies Tonight Mode fields in POST /api/recommendation-runs and year range validation."""
+    import json
+    from unittest.mock import AsyncMock, patch
+
+    from app.models.taste import TasteProfile
+
+    profile = TasteProfile(
+        version="v-api-tonight",
+        profile_json=json.dumps(
+            {
+                "summary": "Sci-Fi fan",
+                "genres": [{"name": "Sci-Fi", "weight": 0.9, "confidence": 0.9}],
+                "themes": [],
+                "directors_or_creators": [],
+                "anti_preferences": [],
+                "temporary_interests": [],
+            }
+        ),
+        active=True,
+    )
+    db_session.add(profile)
+    db_session.commit()
+
+    # 1. Invalid year range -> 422
+    res_invalid = app_client.post(
+        "/api/recommendation-runs",
+        json={"year_min": 2022, "year_max": 2010},
+    )
+    assert res_invalid.status_code == 422
+
+    # 2. Valid Tonight Mode payload -> 202 with parameters echoed
+    with patch(
+        "app.api.v1.recommendations._run_recommendation_pipeline",
+        new_callable=AsyncMock,
+    ):
+        res_ok = app_client.post(
+            "/api/recommendation-runs",
+            json={
+                "movie_limit": 5,
+                "show_limit": 3,
+                "mood_prompt": "lekka komedia",
+                "max_runtime_minutes": 120,
+                "year_min": 2015,
+                "year_max": 2024,
+                "media_type": "movie",
+            },
+        )
+    assert res_ok.status_code == 202
+    data = res_ok.json()
+    assert data["parameters"]["mood_prompt"] == "lekka komedia"
+    assert data["parameters"]["max_runtime_minutes"] == 120
+    assert data["parameters"]["year_min"] == 2015
+    assert data["parameters"]["year_max"] == 2024
+    assert data["parameters"]["media_type"] == "movie"

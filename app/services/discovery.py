@@ -22,6 +22,48 @@ from app.services.locale import locale_service
 
 logger = logging.getLogger(__name__)
 
+# Lightweight PL/EN keyword mapping for ad-hoc mood discovery
+MOOD_GENRE_KEYWORDS: Dict[str, tuple[str, ...]] = {
+    "comedy": (
+        "comedy",
+        "komedia",
+        "komedii",
+        "komedi",
+        "funny",
+        "śmieszn",
+        "smieszn",
+        "lekk",
+        "light",
+        "feel-good",
+        "zabawn",
+    ),
+    "thriller": ("thriller", "napięci", "napieci", "mroczn", "dark", "suspense"),
+    "action": ("action", "akcj", "adrenalin", "fast-paced"),
+    "drama": ("drama", "dramat", "wzrusz", "emotional", "poruszaj"),
+    "crime": ("crime", "kryminał", "kryminal", "detective", "detektyw", "noir"),
+    "science fiction": ("sci-fi", "scifi", "science fiction", "kosmos", "space", "cyberpunk"),
+    "horror": ("horror", "straszn", "scary", "groz"),
+    "romance": ("romance", "romans", "romantyczn", "love", "miłość", "milosc"),
+    "mystery": ("mystery", "tajemnic", "zagadk"),
+    "adventure": ("adventure", "przygod"),
+    "fantasy": ("fantasy", "fantasty", "magia", "magic"),
+    "documentary": ("documentary", "dokument"),
+}
+
+
+def extract_mood_genres(mood_prompt: Optional[str]) -> List[str]:
+    """Extracts up to 3 TMDB genre names matching keywords in an ad-hoc mood prompt."""
+    if not mood_prompt or not mood_prompt.strip():
+        return []
+    text = mood_prompt.lower()
+    matched: List[str] = []
+    for genre_name, keywords in MOOD_GENRE_KEYWORDS.items():
+        if any(kw in text for kw in keywords):
+            matched.append(genre_name)
+        if len(matched) >= 3:
+            break
+    return matched
+
 
 class DiscoveryService:
     """Discovers and normalizes movie and TV show candidates from TMDB
@@ -176,14 +218,24 @@ class DiscoveryService:
         favorites: Optional[List[MediaItem]] = None,
         excluded_tmdb_ids: Optional[Set[int]] = None,
         max_pages: int = 5,
+        media_type: str = "all",
+        max_runtime_minutes: Optional[int] = None,
+        year_min: Optional[int] = None,
+        year_max: Optional[int] = None,
+        mood_prompt: Optional[str] = None,
     ) -> List[CandidateItem]:
-        """Harvests candidates across 4 distinct strategies concurrently, paginating genres
+        """Harvests candidates across strategies concurrently, applying ad-hoc constraints
 
-        and rotating exploration pages when excluded_tmdb_ids leaves too few clean candidates.
+        (media_type, runtime, year range, mood) and rotating exploration pages.
         """
         candidates_map: Dict[tuple[str, int], CandidateItem] = {}
         excluded = excluded_tmdb_ids or set()
         sem = asyncio.Semaphore(5)
+
+        include_movies = media_type in {"all", "movie"}
+        include_shows = media_type in {"all", "show"}
+        date_gte = f"{year_min}-01-01" if year_min is not None else None
+        date_lte = f"{year_max}-12-31" if year_max is not None else None
 
         if language:
             self.tmdb.default_language = locale_service.get_tmdb_language(language)
@@ -209,12 +261,21 @@ class DiscoveryService:
         if favorites is not None:
             fav_items = favorites
         elif db is not None:
-            fav_items = await self.get_favorites_from_db(db, limit=10)
+            fav_items = await self.get_favorites_from_db(
+                db,
+                limit=10,
+                movie_limit=None if include_movies else 0,
+                show_limit=None if include_shows else 0,
+            )
         else:
             fav_items = []
 
         async def fetch_fav_recommendations(fav: MediaItem) -> List[Optional[CandidateItem]]:
             if not fav.tmdb_id:
+                return []
+            if fav.media_type == "movie" and not include_movies:
+                return []
+            if fav.media_type == "show" and not include_shows:
                 return []
             async with sem:
                 try:
@@ -241,12 +302,12 @@ class DiscoveryService:
         for fav in fav_items:
             tasks.append(fetch_fav_recommendations(fav))
 
-        # 3. Strategy B: Preferred genres from profile (35%)
+        # 3. Strategy B: Preferred genres from profile (35%) & Ad-hoc Mood genres
         sorted_genres = sorted(profile.genres, key=lambda g: g.weight * g.confidence, reverse=True)
         top_genres = sorted_genres[:3]
 
         async def fetch_genre_movies(
-            g_name: str, g_id: str, page: int = 1
+            g_name: str, g_id: str, page: int = 1, strategy: str = "profile_genres"
         ) -> List[Optional[CandidateItem]]:
             async with sem:
                 try:
@@ -255,10 +316,13 @@ class DiscoveryService:
                         without_genres=movie_without_ids or None,
                         vote_count_gte=100,
                         vote_average_gte=7.0,
+                        with_runtime_lte=max_runtime_minutes,
+                        release_date_gte=date_gte,
+                        release_date_lte=date_lte,
                         page=page,
                     )
                     return [
-                        self._normalize_movie(item, strategy="profile_genres")
+                        self._normalize_movie(item, strategy=strategy)
                         for item in res_m.get("results", [])[:10]
                     ]
                 except TMDBAuthError:
@@ -270,7 +334,7 @@ class DiscoveryService:
             return []
 
         async def fetch_genre_shows(
-            g_name: str, g_id: str, page: int = 1
+            g_name: str, g_id: str, page: int = 1, strategy: str = "profile_genres"
         ) -> List[Optional[CandidateItem]]:
             async with sem:
                 try:
@@ -279,10 +343,13 @@ class DiscoveryService:
                         without_genres=show_without_ids or None,
                         vote_count_gte=50,
                         vote_average_gte=7.0,
+                        with_runtime_lte=max_runtime_minutes,
+                        first_air_date_gte=date_gte,
+                        first_air_date_lte=date_lte,
                         page=page,
                     )
                     return [
-                        self._normalize_show(item, strategy="profile_genres")
+                        self._normalize_show(item, strategy=strategy)
                         for item in res_s.get("results", [])[:8]
                     ]
                 except TMDBAuthError:
@@ -296,16 +363,37 @@ class DiscoveryService:
         movie_genre_queries: List[tuple[str, str]] = []
         show_genre_queries: List[tuple[str, str]] = []
         for genre in top_genres:
-            movie_genre_ids = resolve_tmdb_genre_ids(genre.name, media_type="movie")
-            if movie_genre_ids:
-                g_id = "|".join(str(gid) for gid in movie_genre_ids)
-                movie_genre_queries.append((genre.name, g_id))
-                tasks.append(fetch_genre_movies(genre.name, g_id, page=1))
-            show_genre_ids = resolve_tmdb_genre_ids(genre.name, media_type="show")
-            if show_genre_ids:
-                g_id = "|".join(str(gid) for gid in show_genre_ids)
-                show_genre_queries.append((genre.name, g_id))
-                tasks.append(fetch_genre_shows(genre.name, g_id, page=1))
+            if include_movies:
+                movie_genre_ids = resolve_tmdb_genre_ids(genre.name, media_type="movie")
+                if movie_genre_ids:
+                    g_id = "|".join(str(gid) for gid in movie_genre_ids)
+                    movie_genre_queries.append((genre.name, g_id))
+                    tasks.append(fetch_genre_movies(genre.name, g_id, page=1))
+            if include_shows:
+                show_genre_ids = resolve_tmdb_genre_ids(genre.name, media_type="show")
+                if show_genre_ids:
+                    g_id = "|".join(str(gid) for gid in show_genre_ids)
+                    show_genre_queries.append((genre.name, g_id))
+                    tasks.append(fetch_genre_shows(genre.name, g_id, page=1))
+
+        # 3b. Ad-hoc Mood discovery (if mood_prompt maps to TMDB genres)
+        for mood_genre in extract_mood_genres(mood_prompt):
+            if mood_genre in without_genres_set:
+                continue
+            if include_movies:
+                m_ids = resolve_tmdb_genre_ids(mood_genre, media_type="movie")
+                if m_ids:
+                    g_id = "|".join(str(gid) for gid in m_ids)
+                    tasks.append(
+                        fetch_genre_movies(mood_genre, g_id, page=1, strategy="ad_hoc_mood")
+                    )
+            if include_shows:
+                s_ids = resolve_tmdb_genre_ids(mood_genre, media_type="show")
+                if s_ids:
+                    g_id = "|".join(str(gid) for gid in s_ids)
+                    tasks.append(
+                        fetch_genre_shows(mood_genre, g_id, page=1, strategy="ad_hoc_mood")
+                    )
 
         # 4. Strategy C: Favorite directors and creators (15%)
         async def fetch_creator_candidates(creator: str) -> List[Optional[CandidateItem]]:
@@ -320,56 +408,65 @@ class DiscoveryService:
                     creator_items: List[Optional[CandidateItem]] = []
 
                     # 4a. Movies directed/created by creator
-                    crew_res = await self.tmdb.discover_movies(
-                        with_crew=str(person_id),
-                        without_genres=movie_without_ids or None,
-                        vote_count_gte=30,
-                    )
-                    creator_items.extend(
-                        self._normalize_movie(item, strategy="director", director=creator)
-                        for item in crew_res.get("results", [])[:5]
-                    )
+                    if include_movies:
+                        crew_res = await self.tmdb.discover_movies(
+                            with_crew=str(person_id),
+                            without_genres=movie_without_ids or None,
+                            vote_count_gte=30,
+                            with_runtime_lte=max_runtime_minutes,
+                            release_date_gte=date_gte,
+                            release_date_lte=date_lte,
+                        )
+                        creator_items.extend(
+                            self._normalize_movie(item, strategy="director", director=creator)
+                            for item in crew_res.get("results", [])[:5]
+                        )
 
                     # 4b. TV shows created/written/directed/executive-produced by creator
-                    tv_credits = await self.tmdb.get_person_tv_credits(person_id)
-                    crew = tv_credits.get("crew", [])
-                    relevant_jobs = {
-                        "creator",
-                        "director",
-                        "writer",
-                        "executive producer",
-                        "showrunner",
-                    }
-                    relevant_depts = {"directing", "writing", "production", "creator"}
+                    if include_shows:
+                        tv_credits = await self.tmdb.get_person_tv_credits(person_id)
+                        crew = tv_credits.get("crew", [])
+                        relevant_jobs = {
+                            "creator",
+                            "director",
+                            "writer",
+                            "executive producer",
+                            "showrunner",
+                        }
+                        relevant_depts = {"directing", "writing", "production", "creator"}
 
-                    shows_by_id: Dict[int, Dict[str, Any]] = {}
-                    for item in crew:
-                        job = str(item.get("job", "")).lower()
-                        dept = str(item.get("department", "")).lower()
-                        if job in relevant_jobs or dept in relevant_depts:
-                            s_id = item.get("id")
-                            if s_id and s_id not in shows_by_id:
-                                if item.get("vote_count", 0) >= 20:
+                        shows_by_id: Dict[int, Dict[str, Any]] = {}
+                        for item in crew:
+                            job = str(item.get("job", "")).lower()
+                            dept = str(item.get("department", "")).lower()
+                            if job in relevant_jobs or dept in relevant_depts:
+                                s_id = item.get("id")
+                                if (
+                                    s_id
+                                    and s_id not in shows_by_id
+                                    and item.get("vote_count", 0) >= 20
+                                ):
                                     g_ids = item.get("genre_ids", [])
                                     if without_genres_set and any(
-                                        TMDB_GENRE_NAMES.get(gid, "").lower() in without_genres_set
+                                        TMDB_GENRE_NAMES.get(gid, "").lower()
+                                        in without_genres_set
                                         for gid in g_ids
                                     ):
                                         continue
                                     shows_by_id[s_id] = item
 
-                    sorted_shows = sorted(
-                        shows_by_id.values(),
-                        key=lambda x: (
-                            float(x.get("vote_average", 0.0)),
-                            float(x.get("popularity", 0.0)),
-                        ),
-                        reverse=True,
-                    )
-                    creator_items.extend(
-                        self._normalize_show(item, strategy="director", creator=creator)
-                        for item in sorted_shows[:5]
-                    )
+                        sorted_shows = sorted(
+                            shows_by_id.values(),
+                            key=lambda x: (
+                                float(x.get("vote_average", 0.0)),
+                                float(x.get("popularity", 0.0)),
+                            ),
+                            reverse=True,
+                        )
+                        creator_items.extend(
+                            self._normalize_show(item, strategy="director", creator=creator)
+                            for item in sorted_shows[:5]
+                        )
                     return creator_items
                 except TMDBAuthError:
                     raise
@@ -397,6 +494,9 @@ class DiscoveryService:
                             sort_by="vote_average.desc",
                             vote_count_gte=250,
                             vote_average_gte=7.8,
+                            with_runtime_lte=max_runtime_minutes,
+                            release_date_gte=date_gte,
+                            release_date_lte=date_lte,
                             page=page,
                         )
                         items = [
@@ -424,6 +524,9 @@ class DiscoveryService:
                             sort_by="vote_average.desc",
                             vote_count_gte=150,
                             vote_average_gte=8.0,
+                            with_runtime_lte=max_runtime_minutes,
+                            first_air_date_gte=date_gte,
+                            first_air_date_lte=date_lte,
                             page=page,
                         )
                         items = [
@@ -440,8 +543,10 @@ class DiscoveryService:
                         break
             return collected
 
-        tasks.append(fetch_exploration_movies())
-        tasks.append(fetch_exploration_shows())
+        if include_movies:
+            tasks.append(fetch_exploration_movies())
+        if include_shows:
+            tasks.append(fetch_exploration_shows())
 
         # Execute initial discovery tasks concurrently
         results = await asyncio.gather(*tasks)
@@ -459,8 +564,16 @@ class DiscoveryService:
             )
 
         for page in range(2, max_pages + 1):
-            need_movies = _count_clean("movie") < target_movies_pool and bool(movie_genre_queries)
-            need_shows = _count_clean("show") < target_shows_pool and bool(show_genre_queries)
+            need_movies = (
+                include_movies
+                and _count_clean("movie") < target_movies_pool
+                and bool(movie_genre_queries)
+            )
+            need_shows = (
+                include_shows
+                and _count_clean("show") < target_shows_pool
+                and bool(show_genre_queries)
+            )
             if not need_movies and not need_shows:
                 break
 

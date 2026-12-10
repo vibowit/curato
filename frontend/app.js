@@ -64,6 +64,7 @@ document.addEventListener("DOMContentLoaded", () => {
   const historyTableContainer = document.getElementById("history-table-container");
   const toastContainer = document.getElementById("toast-container");
   const fallbackBanner = document.getElementById("fallback-banner");
+  const runFiltersBadge = document.getElementById("run-filters-badge");
   const generationProgress = document.getElementById("generation-progress");
   const generationProgressPercent = document.getElementById("generation-progress-percent");
   const generationProgressBar = document.getElementById("generation-progress-bar");
@@ -192,6 +193,14 @@ document.addEventListener("DOMContentLoaded", () => {
         }
       });
 
+      document.querySelectorAll("[data-i18n-placeholder]").forEach((el) => {
+        const key = el.getAttribute("data-i18n-placeholder");
+        const val = t(key);
+        if (val) {
+          el.setAttribute("placeholder", val);
+        }
+      });
+
       // Update dynamic UI parts
       updateProfilePill();
 
@@ -280,6 +289,49 @@ document.addEventListener("DOMContentLoaded", () => {
   function updateFallbackBanner(run) {
     if (!fallbackBanner) return;
     fallbackBanner.classList.toggle("hidden", !run || !run.is_fallback);
+  }
+
+  function updateRunFiltersBadge(run) {
+    if (!runFiltersBadge) return;
+    const params = (run && run.parameters) || {};
+    const chips = [];
+
+    if (params.mood_prompt && String(params.mood_prompt).trim()) {
+      chips.push(`"${String(params.mood_prompt).trim()}"`);
+    }
+    if (params.media_type === "movie") {
+      chips.push(t("tonight_media_movie", "Tylko filmy"));
+    } else if (params.media_type === "show") {
+      chips.push(t("tonight_media_show", "Tylko seriale"));
+    }
+    if (params.max_runtime_minutes) {
+      chips.push(`≤ ${params.max_runtime_minutes} min`);
+    }
+    if (params.year_min || params.year_max) {
+      const from = params.year_min || "…";
+      const to = params.year_max || "…";
+      chips.push(`${from}–${to}`);
+    }
+
+    runFiltersBadge.innerHTML = "";
+    if (chips.length === 0) {
+      runFiltersBadge.classList.add("hidden");
+      return;
+    }
+
+    const prefix = document.createElement("span");
+    prefix.className = "run-filters-prefix";
+    prefix.textContent = `${t("tonight_badge_prefix", "Na dziś wieczór")}:`;
+    runFiltersBadge.appendChild(prefix);
+
+    chips.forEach((label) => {
+      const chip = document.createElement("span");
+      chip.className = "run-filter-chip";
+      chip.textContent = label;
+      runFiltersBadge.appendChild(chip);
+    });
+
+    runFiltersBadge.classList.remove("hidden");
   }
 
   function hideGenerationProgress() {
@@ -421,6 +473,7 @@ document.addEventListener("DOMContentLoaded", () => {
       runMetaStatus.textContent = run.status.toUpperCase();
       runMetaStatus.className = `badge ${run.status === "completed" ? "badge-success" : "badge-warning"}`;
       updateFallbackBanner(run);
+      updateRunFiltersBadge(run);
 
       if (run.status === "pending" || run.status === "running") {
         updateGenerationProgress(run);
@@ -1045,7 +1098,19 @@ document.addEventListener("DOMContentLoaded", () => {
     const showLimit = Number(document.getElementById("input-show-limit").value) || 5;
     const excludeAnim = document.getElementById("input-exclude-animation").checked;
     const includeWildcards = document.getElementById("input-include-wildcards") ? document.getElementById("input-include-wildcards").checked : true;
+    const moodPrompt = (document.getElementById("input-mood-prompt")?.value || "").trim();
+    const mediaType = document.getElementById("input-media-type")?.value || "all";
+    const maxRuntimeRaw = document.getElementById("input-max-runtime")?.value || "";
+    const yearMinRaw = document.getElementById("input-year-min")?.value || "";
+    const yearMaxRaw = document.getElementById("input-year-max")?.value || "";
+    const yearMin = yearMinRaw ? Number(yearMinRaw) : null;
+    const yearMax = yearMaxRaw ? Number(yearMaxRaw) : null;
     const runLang = state.currentLang;
+
+    if (yearMin !== null && yearMax !== null && yearMin > yearMax) {
+      showToast(t("tonight_invalid_years", "Rok początkowy nie może być większy niż rok końcowy."), "warning");
+      return;
+    }
 
     const btnSubmit = document.getElementById("btn-submit-run");
     btnSubmit.disabled = true;
@@ -1059,7 +1124,12 @@ document.addEventListener("DOMContentLoaded", () => {
         exclude_genres: excludeAnim ? ["Animation"] : [],
         include_wildcards: includeWildcards,
         language: runLang,
+        media_type: mediaType,
       };
+      if (moodPrompt) payload.mood_prompt = moodPrompt;
+      if (maxRuntimeRaw) payload.max_runtime_minutes = Number(maxRuntimeRaw);
+      if (yearMin !== null) payload.year_min = yearMin;
+      if (yearMax !== null) payload.year_max = yearMax;
       const newRun = await api("/api/recommendation-runs", {
         method: "POST",
         body: JSON.stringify(payload),
